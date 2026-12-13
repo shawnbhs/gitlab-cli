@@ -40,7 +40,9 @@ class _FakeRequests:
         self.payload = payload
         self.calls = []
 
-    def get(self, url, headers=None, params=None, timeout=None):
+    def get(self, url, headers=None, params=None, timeout=None, *, allow_redirects):
+        if allow_redirects:
+            raise AssertionError("HTTP client must not follow redirects automatically")
         self.calls.append({"url": url, "params": dict(params or {})})
         return _Resp(self.payload)
 
@@ -74,11 +76,11 @@ class ScopeSafetyTests(ApiStubCase):
     def test_the_default_scope_returns_nothing_without_an_explicit_owner(self):
         self.install([project("anna_user/investment-data")])
         self.assertEqual(
-            api.get_user_namespace_projects("http://h", {}), [])
+            api.get_user_namespace_projects("https://gitlab.example.invalid", {}), [])
 
     def test_the_default_scope_makes_no_request_at_all(self):
         self.install([project("anna_user/investment-data")])
-        api.get_user_namespace_projects("http://h", {})
+        api.get_user_namespace_projects("https://gitlab.example.invalid", {})
         self.assertEqual(self.fake.calls, [],
                          "the instance was queried with no owner specified")
 
@@ -86,13 +88,13 @@ class ScopeSafetyTests(ApiStubCase):
         self.install([project("a/b")])
         for scope in ("", "off", "none", "false"):
             self.assertEqual(
-                api.get_user_namespace_projects("http://h", {}, scope=scope), [],
+                api.get_user_namespace_projects("https://gitlab.example.invalid", {}, scope=scope), [],
                 scope)
         self.assertEqual(self.fake.calls, [])
 
     def test_scope_own_queries_only_that_users_namespace_endpoint(self):
         self.install([project("anna_user/investment-data")])
-        out = api.get_user_namespace_projects("http://h", {}, scope="own",
+        out = api.get_user_namespace_projects("https://gitlab.example.invalid", {}, scope="own",
                                               owner_ref="anna_user")
         self.assertEqual([p["path_with_namespace"] for p in out],
                          ["anna_user/investment-data"])
@@ -101,7 +103,7 @@ class ScopeSafetyTests(ApiStubCase):
     def test_scope_all_is_reachable_but_must_be_asked_for_by_name(self):
         self.install([project("anna_user/investment-data"),
                       project("someone_else/private-notes")])
-        out = api.get_user_namespace_projects("http://h", {}, scope="all")
+        out = api.get_user_namespace_projects("https://gitlab.example.invalid", {}, scope="all")
         self.assertEqual(len(out), 2)
         self.assertIn("/projects", self.fake.calls[0]["url"])
 
@@ -111,7 +113,7 @@ class NamespaceFilteringTests(ApiStubCase):
     def test_group_projects_are_excluded(self):
         self.install([project("initech/feed-ms", kind="group"),
                       project("anna_user/investment-data")])
-        out = api.get_user_namespace_projects("http://h", {}, scope="all")
+        out = api.get_user_namespace_projects("https://gitlab.example.invalid", {}, scope="all")
         self.assertEqual([p["path_with_namespace"] for p in out],
                          ["anna_user/investment-data"])
 
@@ -120,7 +122,7 @@ class NamespaceFilteringTests(ApiStubCase):
         self.install([project("ghost/x"), project("support-bot/y"),
                       project("group_35_bot_ab12cd/z"),
                       project("anna_user/investment-data")])
-        out = api.get_user_namespace_projects("http://h", {}, scope="all")
+        out = api.get_user_namespace_projects("https://gitlab.example.invalid", {}, scope="all")
         self.assertEqual([p["path_with_namespace"] for p in out],
                          ["anna_user/investment-data"])
 
@@ -133,7 +135,7 @@ class NamespaceFilteringTests(ApiStubCase):
 
     def test_results_are_sorted_by_path_with_namespace(self):
         self.install([project("zeta_user/b"), project("alpha_user/a")])
-        out = api.get_user_namespace_projects("http://h", {}, scope="all")
+        out = api.get_user_namespace_projects("https://gitlab.example.invalid", {}, scope="all")
         self.assertEqual([p["path_with_namespace"] for p in out],
                          ["alpha_user/a", "zeta_user/b"])
 
@@ -142,7 +144,7 @@ class NamespaceFilteringTests(ApiStubCase):
         GitLab versions."""
         self.install([project("initech/feed-ms", kind="group"),
                       project("anna_user/investment-data")])
-        out = api.get_user_projects("http://h", {}, "anna_user")
+        out = api.get_user_projects("https://gitlab.example.invalid", {}, "anna_user")
         self.assertEqual([p["path_with_namespace"] for p in out],
                          ["anna_user/investment-data"])
 

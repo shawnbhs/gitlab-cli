@@ -193,8 +193,15 @@ def _lfs_missing(target: str):
 _GIT_CLONE_REPO = clone_repo
 
 
-def _clone(token: str, url: str, target: str) -> dict:
+def _trusted_clone_url(url: str, origin: str) -> bool:
+    expected = gitlib.https_origin(origin)
+    return expected is not None and gitlib.https_origin(url) == expected
+
+
+def _clone(token: str, url: str, target: str, *, origin: str = "") -> dict:
     """{"status": ..., "detail": str} for one clone attempt."""
+    if token and not _trusted_clone_url(url, origin):
+        return {"status": gitlib.S_AUTH, "detail": gitlib._AUTH_REFUSED}
     if clone_repo is not _GIT_CLONE_REPO:
         ok = clone_repo(token, url, target)
         return {"status": "ok" if ok else gitlib.S_ERROR, "detail": ""}
@@ -562,13 +569,17 @@ def unique_commits_vs_server(repo_dir: str, url: str, token: str = "") -> dict:
         res["detail"] = "no URL to verify against"
         return res
 
+    env = gitlib._auth_env(url, token) if token else None
+    if token and (not env or not gitlib._same_git_url(url, repo_dir)):
+        res["detail"] = gitlib._AUTH_REFUSED
+        return res
     refspec = f"+refs/heads/*:{_CHECK_NS}/heads/*"
     tagspec = f"+refs/tags/*:{_CHECK_NS}/tags/*"
     try:
         rc, _, err = gitlib._run(
             [gitlib.GIT_BIN, "-C", repo_dir, "fetch", "--quiet", "--no-tags",
              "--", url, refspec, tagspec],
-            env_extra=gitlib._auth_env(url, token) if token else None)
+            env_extra=env)
         if rc != 0:
             res["detail"] = ("could not reach the server to verify: "
                              + " ".join((err or "").split())[:160])
@@ -1140,10 +1151,14 @@ def try_rename_repair(cfg: dict, proj: dict, target: str, index: dict,
             res["detail"] = why
             return res
 
+        token = cfg.get("token") or ""
+        if token and not _trusted_clone_url(new_url, cfg.get("url", "")):
+            res.update(action="refused", detail=gitlib._AUTH_REFUSED)
+            return res
         if root is None:
-            safety = move_safety(cand_dir, new_url, cfg.get("token") or "")
+            safety = move_safety(cand_dir, new_url, token)
         else:
-            safety = move_safety(cand_dir, new_url, cfg.get("token") or "",
+            safety = move_safety(cand_dir, new_url, token,
                                  root=root, target=target)
         if not safety["safe"]:
             res.update(action="refused", **{"from": cand_dir})
@@ -1399,8 +1414,12 @@ def _process_group(cfg: dict, group: dict, local_path: str,
             if prior is not None and _lfs_missing(target) is not False:
                 # Flagged LFS-incomplete last run: retry the content fetch
                 # once (never re-cloned), then measure again.
-                lfs_detail = gitlib._complete_lfs(
-                    target, proj["http_url_to_repo"], cfg.get("token") or "")
+                url = proj["http_url_to_repo"]
+                token = cfg.get("token") or ""
+                if token and not _trusted_clone_url(url, cfg.get("url", "")):
+                    lfs_detail = gitlib._AUTH_REFUSED
+                else:
+                    lfs_detail = gitlib._complete_lfs(target, url, token)
             name = proj.get("path_with_namespace") or proj["path"]
             if prior is not None and _lfs_missing(target) is not False:
                 # Present and valid, but its LFS contents are still missing:
@@ -1518,7 +1537,8 @@ def _process_group(cfg: dict, group: dict, local_path: str,
             made_dir = True
 
         print_project(proj["path"], depth + 1)
-        res = _clone(cfg["token"], proj["http_url_to_repo"], target)
+        res = _clone(cfg["token"], proj["http_url_to_repo"], target,
+                     origin=cfg.get("url", ""))
         status = res.get("status")
         detail = res.get("detail") or ""
         if status == "ok":
@@ -2372,7 +2392,7 @@ def cmd_retry_failed(cfg: dict, group_path: str, dest: str = "."):
             still_failed.append(entry)
             continue
 
-        res = _clone(cfg["token"], e["url"], target)
+        res = _clone(cfg["token"], e["url"], target, origin=cfg.get("url", ""))
         status = res.get("status")
         detail = res.get("detail") or ""
         if status == "ok":

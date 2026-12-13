@@ -66,7 +66,7 @@ class AnchorTests(TempTreeTestCase):
 
     def test_build_cfg_master_dir_is_absolute_and_anchored(self):
         import instances
-        cfg = instances.build_cfg({"name": "t", "url": "http://git.example.net",
+        cfg = instances.build_cfg({"name": "t", "url": "https://git.example.net",
                                    "token": "unused", "master_dir": "MasterGroups",
                                    "folder": ""})
         self.assertTrue(os.path.isabs(cfg["master_dir"]), cfg["master_dir"])

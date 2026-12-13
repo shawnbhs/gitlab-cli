@@ -69,7 +69,7 @@ class SandboxConfig(unittest.TestCase):
     #: what a real, healthy record looks like — INCLUDING the new key.
     RECORD = {
         "name": "SandboxLab",
-        "url": "http://git.example.net",
+        "url": "https://git.example.net",
         "token_env": "GITLAB_TOKEN_SANDBOXLAB",
         "master_dir": "MasterGroups",
         "folder": "sandboxlab",

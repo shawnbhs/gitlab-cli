@@ -463,6 +463,9 @@ class TestSignatureConformance(unittest.TestCase):
             "mr-merge": ["mr-merge", "group-a/project-a", "7"],
             "issue-comment": ["issue-comment", "group-a/project-a", "3", "ok"],
             "create-branch": ["create-branch", "group-a/project-a", "f", "main"],
+            "protect-branch": ["protect-branch", "team/app", "main",
+                               "--push", "maintainer", "--merge", "developer"],
+            "set-member": ["set-member", "team/app", "24", "--role", "developer"],
             "create-group": ["create-group", "Team A", "--parent", "group-a",
                              "--path", "team-a", "--visibility", "internal"],
             "create-project": ["create-project", "api", "--namespace",
@@ -773,6 +776,145 @@ class TestWriteFlow(unittest.TestCase):
                 code = cli.main(["mr-approve", "group-a/project-a", "7", "--yes"])
         self.assertEqual(code, 0)
         self.assertEqual(do_mock.call_count, 1)
+
+    def test_governance_requires_explicit_ok_and_snapshot(self) -> None:
+        for argv in (
+            ["protect-branch", "team/app", "main", "--push", "maintainer",
+             "--merge", "developer"],
+            ["set-member", "team/app", "24", "--role", "developer"],
+        ):
+            base = argv[0].replace("-", "_")
+            invalid = (
+                {"expected": {"project_id": 19}},
+                {"ok": "true", "expected": {"project_id": 19}},
+                {"ok": True},
+                {"ok": True, "expected": None},
+                {"ok": True, "expected": {}},
+                {"ok": True, "expected": "not a snapshot"},
+            )
+            for fields in invalid:
+                for flags in ([], ["--yes"]):
+                    with self.subTest(command=argv[0], fields=fields, flags=flags):
+                        _, do = self.patch_pair(base, {"action": base, **fields})
+                        prompts = []
+                        code, _, err = run_cli([*argv, *flags], answers=["y"], prompts=prompts)
+                        self.assertEqual(code, 1)
+                        self.assertIn("preview", err)
+                        self.assertEqual(prompts, [])
+                        do.assert_not_called()
+
+    def test_governance_refuses_a_target_that_cannot_be_shown_exactly(self) -> None:
+        for argv, identity in (
+            (["protect-branch", "19", "main", "--push", "maintainer", "--merge", "developer"],
+             {"project_path": "team\n/app", "branch": "main"}),
+            (["protect-branch", "19", "main", "--push", "maintainer", "--merge", "developer"],
+             {"project_path": "team/app", "branch": "ma\u200bin"}),
+            (["set-member", "19", "24", "--role", "developer"],
+             {"project": "team/app", "username": "glpat-" + "examplemarker"}),
+            (["set-member", "19", "24", "--role", "developer"],
+             {"project": "team\u202e/app", "username": "sample-user"}),
+        ):
+            with self.subTest(command=argv[0]):
+                base = argv[0].replace("-", "_")
+                _, do = self.patch_pair(base, preview(
+                    base, expected={"project_id": 19, **identity}))
+                prompts = []
+                code, out, err = run_cli([*argv, "--yes"], prompts=prompts)
+                self.assertEqual(code, 1)
+                self.assertIn("displayed exactly", err)
+                self.assertNotIn("examplemarker", out + err)
+                self.assertEqual(prompts, [])
+                do.assert_not_called()
+
+    def test_merge_refuses_a_target_that_cannot_be_shown_exactly(self) -> None:
+        for target in ("", "main\nrelease", "ma\x1bin", "main\u202e", "main\u200b",
+                       " main ", "glpat-" + "examplemarker"):
+            with self.subTest(target=target):
+                detail = preview("mr_merge", danger=True, target_branch=target, sha="abc123")
+                _, do = self.patch_pair("mr_merge", detail)
+                prompts = []
+                code, out, err = run_cli(
+                    ["mr-merge", "team/app", "7", "--yes"], answers=[target], prompts=prompts)
+                self.assertEqual(code, 1)
+                self.assertIn("target branch", err)
+                self.assertEqual(prompts, [])
+                self.assertNotIn("examplemarker", out + err)
+                do.assert_not_called()
+
+    def test_write_requires_preview_flush_before_prompt_and_mutation(self) -> None:
+        for flags in ([], ["--yes"], ["--json", "--yes"]):
+            with self.subTest(flags=flags):
+                _, do = self.patch_pair("set_member", preview(
+                    "set_member", expected={"project_id": 19, "project": "team/app",
+                                            "username": "sample-user"}))
+                stream = io.StringIO()
+                with mock.patch.object(stream, "flush", side_effect=OSError("output unavailable")), \
+                        mock.patch.object(cli, "_ask", return_value="y") as ask, \
+                        redirect_stdout(stream), redirect_stderr(io.StringIO()) as err:
+                    code = cli.main(["set-member", "team/app", "24", "--role", "developer", *flags])
+                self.assertEqual(code, 1)
+                self.assertIn("output unavailable", err.getvalue())
+                ask.assert_not_called()
+                do.assert_not_called()
+
+    def test_protect_branch_yes_prints_preview_and_passes_its_snapshot(self) -> None:
+        snapshot = {"project_id": 19, "project_path": "team/app", "branch": "main", "rule": None}
+        prev = mock.Mock(return_value=preview(
+            "protect_branch", danger=True, expected=snapshot,
+            summary="Create: team/app / main. Push: maintainer. Merge: developer. "
+                    "Force push: disabled."))
+        do = mock.Mock(return_value={"action": "protect_branch", "ok": True})
+        sibling = types.ModuleType("gitlab_mcp.branch_policy")
+        sibling.preview_protect_branch = prev
+        sibling.do_protect_branch = do
+        prompts = []
+        with mock.patch.dict(sys.modules, {sibling.__name__: sibling}):
+            code, out, err = run_cli(
+                ["protect-branch", "team/app", "main", "--push", "maintainer",
+                 "--merge", "developer", "--yes"], prompts=prompts)
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(prompts, [])
+        self.assertIn("preview: protect_branch", out)
+        self.assertIn("team/app / main", out)
+        self.assertIn("Push: maintainer. Merge: developer. Force push: disabled.", out)
+        self.assertNotIn("expected:", out)
+        params = {"project": "team/app", "branch": "main",
+                  "push": "maintainer", "merge": "developer"}
+        prev.assert_called_once_with(mock.ANY, **params)
+        do.assert_called_once_with(mock.ANY, **params, expected=snapshot)
+        self.assertIs(do.call_args.kwargs["expected"], snapshot)
+
+    def test_set_member_shows_identity_and_role_change_before_confirmation(self) -> None:
+        snapshot = {"project_id": 19, "project": "team/app", "user_id": 24,
+                    "username": "sample-user", "previous_role": "reporter"}
+        prev = mock.Mock(return_value=preview(
+            "set_member", expected=snapshot, project="team/app", user_id=24,
+            role="developer", summary="Change direct access for sample-user (ID 24) "
+                                      "on 'team/app' from reporter to developer."))
+        do = mock.Mock(return_value={"action": "set_member", "ok": True})
+        sibling = types.ModuleType("gitlab_mcp.direct_member")
+        sibling.preview_set_member = prev
+        sibling.do_set_member = do
+        out = io.StringIO()
+
+        def confirm(prompt):
+            self.assertEqual(prompt, "Proceed? [y/N] ")
+            shown = out.getvalue()
+            for text in ("sample-user (ID 24)", "team/app", "from reporter to developer"):
+                self.assertIn(text, shown)
+            self.assertNotIn("expected:", shown)
+            do.assert_not_called()
+            return "yes"
+
+        with mock.patch.dict(sys.modules, {sibling.__name__: sibling}), \
+                mock.patch.object(cli, "_ask", side_effect=confirm), \
+                redirect_stdout(out), redirect_stderr(io.StringIO()) as err:
+            code = cli.main(["set-member", "team/app", "24", "--role", "developer"])
+        self.assertEqual(code, 0, msg=err.getvalue())
+        params = {"project": "team/app", "user_id": 24, "role": "developer"}
+        prev.assert_called_once_with(mock.ANY, **params)
+        do.assert_called_once_with(mock.ANY, **params, expected=snapshot)
+        self.assertIs(do.call_args.kwargs["expected"], snapshot)
 
     def test_not_ok_preview_exits_one_without_asking(self) -> None:
         _, do_mock = self.patch_pair(

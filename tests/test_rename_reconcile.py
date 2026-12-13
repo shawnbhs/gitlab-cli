@@ -24,13 +24,15 @@ import subprocess
 import unittest
 
 import _bootstrap  # noqa: F401  (path + error-log guard)
-from _bootstrap import TempTreeTestCase, git, GIT, BASE, HOST, fake_cfg
+from _bootstrap import TempTreeTestCase, git, GIT, HOST, fake_cfg
 
 from tests import _home_guard
 
 import api
 import clone as clone_mod
 import coverage as cov
+
+BASE = f"https://{HOST}"
 
 
 def setUpModule():
@@ -104,7 +106,7 @@ class ReconcileCase(TempTreeTestCase):
         clone_mod.reset_presence_cache()
         clone_mod.reset_redirect_cache()
         self._saved = {}
-        self.cfg = fake_cfg()
+        self.cfg = fake_cfg(url=BASE)
         self.cfg["token"] = ""
         self.cloned = []
 
@@ -113,7 +115,6 @@ class ReconcileCase(TempTreeTestCase):
             raise AssertionError("a clone was attempted")
 
         self.patch("clone_repo", _no_clone)
-        self.patch("_clone", _no_clone)
 
         def _no_network_check(*a, **k):
             raise AssertionError("unique_commits_vs_server must not run for "
@@ -376,7 +377,7 @@ class D3SameDeviceRenameCarriesEverything(ReconcileCase):
         old = self.clone_old("group-a/legacy-tools/cred")
         self.server({"group-a/legacy-tools/cred": "group-a/data-team/cred"})
         p = proj("group-a/data-team/cred",
-                 url=f"http://someone:not-a-real-secret@{HOST}/group-a/data-team/cred.git")
+                 url=f"https://someone:not-a-real-secret@{HOST}/group-a/data-team/cred.git")
         res = self.repair(p)
         self.assertEqual(res["action"], "moved", res)
         url = self.origin(self.at("group-a/data-team/cred"))
@@ -661,12 +662,14 @@ class CmdCloneFollowsRenames(ReconcileCase):
 
         def fake_clone(token, url, target):
             made.append(target)
-            return {"status": "ok", "detail": ""}
-        self.patch("_clone", fake_clone)
+            return True
+        self.patch("clone_repo", fake_clone)
+        self.cfg["token"] = "unused-offline"
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             clone_mod.cmd_clone(self.cfg, "group-a/data-team", self.dest)
-        self.assertEqual(len(made), 1, "tier 3 off -> the project is cloned")
+        self.assertEqual(made, [self.at("group-a/data-team/data-team-labeler")],
+                         "tier 3 off: clone at the current project path")
         self.assertIn("is off this run", buf.getvalue())
 
 

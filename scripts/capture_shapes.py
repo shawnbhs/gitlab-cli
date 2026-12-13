@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Capture SANITIZED response shapes from BOTH live GitLab instances.
 
-Read-only: every request is an HTTP GET. Nothing is written to any server,
+Read-only: HTTPS GET only, with no redirects. Nothing is written to any server,
 nothing is written to ``~/.gitlab-cli``, and nothing is written outside
 ``tests/fixtures/``.
 
@@ -52,6 +52,7 @@ import re
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 try:
     import requests
@@ -562,7 +563,7 @@ class Capture:
 
     def __init__(self, label: str, url: str, headers: dict, san: Sanitizer) -> None:
         self.label = label
-        self.api = url.rstrip("/") + "/api/v4"
+        self.api = self._api_url(url)
         self.san = san
         self.session = requests.Session()
         self.session.headers.update(dict(headers))
@@ -570,6 +571,21 @@ class Capture:
         self.count = 0
         self.meta: list[dict] = []
         self.raw: dict[str, Any] = {}
+
+    @staticmethod
+    def _api_url(url: str) -> str:
+        if isinstance(url, str) and not any(
+            ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch in "\\?#" for ch in url
+        ):
+            try:
+                parts = urlsplit(url)
+                if (parts.scheme == "https" and parts.hostname and parts.username is None
+                        and not parts.netloc.endswith(":") and parts.port != 0):
+                    return url.rstrip("/") + "/api/v4"
+            except ValueError:
+                pass  # Do not echo a malformed URL; it could contain credentials.
+        raise ValueError("GitLab requires a valid HTTPS URL without credentials, "
+                         "a query, or a fragment.")
 
     def get(self, name: str, path: str, params: dict | None = None) -> Any:
         if self.count >= MAX_REQUESTS:
@@ -580,9 +596,10 @@ class Capture:
         err = ""
         data: Any = None
         try:
-            r = self.session.get(self.api + path, params=params, timeout=TIMEOUT)
+            r = self.session.get(self.api + path, params=params, timeout=TIMEOUT,
+                                 allow_redirects=False)
             status = r.status_code
-            if r.status_code < 400:
+            if 200 <= status < 300:
                 try:
                     data = r.json()
                 except ValueError:

@@ -22,13 +22,14 @@
 import base64
 import os
 import unittest
+from unittest.mock import patch
 
 from _bootstrap import TempTreeTestCase, assert_no_credentials
 
 import git as gitlib
 
 FAKE_TOKEN = "glpat-" + "FAKEtokenFAKEtokenFK"
-CLEAN_URL = "http://git.example.net/initech/feed-ms.git"
+CLEAN_URL = "https://git.example.net/initech/feed-ms.git"
 
 
 class UrlHygieneTests(unittest.TestCase):
@@ -37,7 +38,7 @@ class UrlHygieneTests(unittest.TestCase):
         """Anyone who can create a project on the instance controls this
         string, so a project whose http_url_to_repo already embeds a
         credential would otherwise have it written into .git/config by us."""
-        dirty = f"http://oauth2:{FAKE_TOKEN}@git.example.net/initech/feed-ms.git"
+        dirty = f"https://oauth2:{FAKE_TOKEN}@git.example.net/initech/feed-ms.git"
         self.assertEqual(gitlib.strip_userinfo(dirty), CLEAN_URL)
 
     def test_stripping_is_idempotent_and_leaves_a_clean_url_alone(self):
@@ -47,56 +48,67 @@ class UrlHygieneTests(unittest.TestCase):
                 f"http://u:p@git.example.net/x.git")), "http://git.example.net/x.git")
 
     def test_base_url_is_the_scheme_host_pair_git_matches_config_on(self):
-        self.assertEqual(gitlib.base_url(CLEAN_URL), "http://git.example.net/")
+        self.assertEqual(gitlib.base_url(CLEAN_URL), "https://git.example.net/")
         self.assertEqual(gitlib.base_url("https://h:8929/a/b.git"),
                          "https://h:8929/")
 
-    def test_inject_token_still_works_for_its_remaining_callers(self):
-        """remotes.py still uses it for one-shot, non-persisting operations —
-        but it must never be handed to a command that stores a URL."""
+    def test_legacy_inject_token_only_accepts_https(self):
+        """Compatibility helper for HTTPS URLs; never use for persisted URLs."""
         out = gitlib.inject_token(CLEAN_URL, FAKE_TOKEN)
         self.assertIn("oauth2:", out)
         self.assertIn("DANGEROUS", gitlib.inject_token.__doc__ or "")
+        plaintext = "http://git.example.net/initech/feed-ms.git"
+        self.assertEqual(gitlib.inject_token(plaintext, FAKE_TOKEN), plaintext)
 
     def test_inject_token_does_not_double_inject(self):
         once = gitlib.inject_token(CLEAN_URL, FAKE_TOKEN)
         self.assertEqual(gitlib.inject_token(once, FAKE_TOKEN), once)
 
 
+def git_config(env):
+    return {env[f"GIT_CONFIG_KEY_{i}"]: env[f"GIT_CONFIG_VALUE_{i}"]
+            for i in range(int(env["GIT_CONFIG_COUNT"]))}
+
+
+AUTH_KEY = "http.https://git.example.net/.extraHeader"
+
+
 class AuthEnvTests(unittest.TestCase):
 
     def test_the_token_is_carried_as_an_env_only_http_header(self):
         env = gitlib._auth_env(CLEAN_URL, FAKE_TOKEN)
-        self.assertEqual(env["GIT_CONFIG_COUNT"], "1")
-        self.assertEqual(env["GIT_CONFIG_KEY_0"],
-                         "http.http://git.example.net/.extraHeader")
-        self.assertTrue(env["GIT_CONFIG_VALUE_0"].startswith(
-            "Authorization: Basic "))
+        config = git_config(env)
+        self.assertTrue(config[AUTH_KEY].startswith("Authorization: Basic "))
+        self.assertEqual(config["http.followRedirects"], "false")
+        self.assertEqual(config["http.sslVerify"], "true")
+        self.assertEqual(env["GIT_ALLOW_PROTOCOL"], "https")
 
     def test_the_header_actually_authenticates_as_oauth2(self):
         """A header that decodes to the wrong thing would fail closed at clone
         time, which is exactly what a silent refactor here would cause."""
         env = gitlib._auth_env(CLEAN_URL, FAKE_TOKEN)
-        blob = env["GIT_CONFIG_VALUE_0"].split("Basic ", 1)[1]
+        blob = git_config(env)[AUTH_KEY].split("Basic ", 1)[1]
         self.assertEqual(base64.b64decode(blob).decode(),
                          f"oauth2:{FAKE_TOKEN}")
 
     def test_the_header_is_scoped_to_one_exact_host(self):
         """Unscoped, a redirect to another host would carry the credential."""
-        key = gitlib._auth_env(CLEAN_URL, FAKE_TOKEN)["GIT_CONFIG_KEY_0"]
-        self.assertIn("git.example.net", key)
-        self.assertNotEqual(
-            key, gitlib._auth_env("http://elsewhere/x.git",
-                                  FAKE_TOKEN)["GIT_CONFIG_KEY_0"])
+        first = git_config(gitlib._auth_env(CLEAN_URL, FAKE_TOKEN))
+        other = git_config(gitlib._auth_env("https://elsewhere.example.net/x.git", FAKE_TOKEN))
+        self.assertEqual({k for k in first if k.endswith(".extraHeader")}, {AUTH_KEY})
+        self.assertEqual({k for k in other if k.endswith(".extraHeader")},
+                         {"http.https://elsewhere.example.net/.extraHeader"})
 
-    def test_an_existing_git_config_count_is_appended_to_not_clobbered(self):
-        os.environ["GIT_CONFIG_COUNT"] = "2"
-        try:
-            env = gitlib._auth_env(CLEAN_URL, FAKE_TOKEN)
-            self.assertEqual(env["GIT_CONFIG_COUNT"], "3")
-            self.assertIn("GIT_CONFIG_KEY_2", env)
-        finally:
-            os.environ.pop("GIT_CONFIG_COUNT", None)
+    def test_the_authenticated_process_replaces_inherited_config_overrides(self):
+        inherited = {"GIT_CONFIG_COUNT": "20", "GIT_CONFIG_KEY_19": "http.followRedirects",
+                     "GIT_CONFIG_VALUE_19": "true", "GIT_SSL_NO_VERIFY": "1"}
+        with patch.dict(os.environ, inherited), patch.object(gitlib.subprocess, "run") as run:
+            run.return_value = gitlib.subprocess.CompletedProcess([], 0, "", "")
+            gitlib._run([gitlib.GIT_BIN, "--version"], env_extra=gitlib._auth_env(CLEAN_URL, FAKE_TOKEN))
+        effective = run.call_args.kwargs["env"]
+        self.assertLess(int(effective["GIT_CONFIG_COUNT"]), 20)
+        self.assertEqual(git_config(effective)["http.followRedirects"], "false")
+        self.assertNotIn("GIT_SSL_NO_VERIFY", effective)
 
     def test_a_token_containing_a_newline_is_refused(self):
         """An HTTP header cannot contain CR/LF — this is a header-injection
@@ -116,13 +128,17 @@ class CloneArgvTests(TempTreeTestCase):
         super().setUp()
         self.calls = []
         self._run = gitlib._run
-        self._save = gitlib.save_credential
-        self._known = gitlib.credential_known
-        gitlib.save_credential = lambda *a, **k: True
-        gitlib.credential_known = lambda *a, **k: True
+        save = patch.object(gitlib, "save_credential")
+        self.save = save.start()
+        self.addCleanup(save.stop)
+        known = patch.object(gitlib, "credential_known")
+        self.known = known.start()
+        self.addCleanup(known.stop)
 
         def fake_run(args, cwd=None, timeout=None, env_extra=None):
             self.calls.append({"args": list(args), "env": dict(env_extra or {})})
+            if "--get-url" in args:
+                return 0, args[-1], ""  # Git reports no configured URL rewrite.
             if "clone" in args:
                 target = args[-1]
                 os.makedirs(os.path.join(target, ".git"), exist_ok=True)
@@ -134,8 +150,6 @@ class CloneArgvTests(TempTreeTestCase):
 
     def tearDown(self):
         gitlib._run = self._run
-        gitlib.save_credential = self._save
-        gitlib.credential_known = self._known
         super().tearDown()
 
     def clone(self, url=CLEAN_URL, token=FAKE_TOKEN):
@@ -143,7 +157,10 @@ class CloneArgvTests(TempTreeTestCase):
         ok = gitlib.clone_repo(token, url, target)
         # clone_repo also runs post-clone checks through _run; pick the clone.
         clone_calls = [c for c in self.calls if "clone" in c["args"]]
+        self.assertTrue(ok)
         self.assertTrue(clone_calls, "git clone was never invoked")
+        self.save.assert_not_called()
+        self.known.assert_not_called()
         return ok, target, clone_calls[-1]
 
     def test_the_token_never_appears_in_the_command_line(self):
@@ -158,7 +175,7 @@ class CloneArgvTests(TempTreeTestCase):
         self.assertIn(CLEAN_URL, call["args"])
 
     def test_a_credential_bearing_api_url_is_cleaned_before_git_sees_it(self):
-        dirty = f"http://oauth2:{FAKE_TOKEN}@git.example.net/initech/feed-ms.git"
+        dirty = f"https://oauth2:{FAKE_TOKEN}@git.example.net/initech/feed-ms.git"
         _, _, call = self.clone(url=dirty)
         self.assertNotIn(FAKE_TOKEN, " ".join(call["args"]))
         self.assertIn(CLEAN_URL, call["args"])
@@ -172,7 +189,7 @@ class CloneArgvTests(TempTreeTestCase):
 
     def test_the_credential_travels_in_the_environment_instead(self):
         _, _, call = self.clone()
-        self.assertTrue(any(k.startswith("GIT_CONFIG_") for k in call["env"]))
+        self.assertIn(AUTH_KEY, git_config(call["env"]))
 
     def test_the_clone_is_not_given_persisting_dash_c_config(self):
         """`git clone -c http.…extraHeader=…` is persisted into .git/config by
@@ -200,7 +217,7 @@ class CredentialProtocolTests(unittest.TestCase):
     """git-credential is a newline-delimited key=value protocol."""
 
     def test_a_field_containing_a_newline_is_refused(self):
-        for bad_url in ("http://git.int\nernal/x.git",):
+        for bad_url in ("https://git.example.\nnet/x.git",):
             self.assertFalse(gitlib.save_credential(bad_url, FAKE_TOKEN))
         self.assertFalse(gitlib.save_credential(CLEAN_URL, "tok\nen"))
         self.assertFalse(gitlib.save_credential(CLEAN_URL, "tok\x00en"))

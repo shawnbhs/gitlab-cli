@@ -30,9 +30,8 @@ DESIGN RULES, each learned from a real failure on this project
 3. Pagination follows the X-Next-Page response header, never a guessed page
    count and never "stop on a short page".
 4. A renamed project reads as missing AND orphan simultaneously. Every orphan
-   is probed with GET /api/v4/projects/:url_encoded_old_path, which follows
-   GitLab's own rename redirect and returns 200 with the current path. A prior
-   audit reported 212 missing when 16 were renames already on disk.
+   is probed with GET /api/v4/projects/:url_encoded_old_path. A direct 200
+   can identify a rename; redirects are not followed and leave it UNKNOWN.
 5. A partial or failed fetch is reported as UNKNOWN — never as zero and never
    as success. A verdict that can only mean "healthy" is worthless.
 6. Liveness uses /api/v4/metadata (fallback /api/v4/user). /api/v4/version
@@ -365,18 +364,45 @@ class OperationalError(Exception):
 # ---------------------------------------------------------------------------
 # HTTP
 # ---------------------------------------------------------------------------
+def require_https_base(url):
+    if isinstance(url, str) and not any(
+        ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch in "\\?#" for ch in url
+    ):
+        try:
+            parts = urllib.parse.urlsplit(url)
+            if (parts.scheme == "https" and parts.hostname and parts.username is None
+                    and not parts.netloc.endswith(":") and parts.port != 0):
+                return parts
+        except ValueError:
+            pass  # Do not echo a malformed URL; it could contain credentials.
+    raise OperationalError("GitLab requires a valid HTTPS URL without credentials, "
+                           "a query, or a fragment.")
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def http_error_302(self, req, fp, code, msg, headers):
+        # Let the default error handler expose the status without parsing Location.
+        return None
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
 def api_request(base_url, path, token, params=None):
     """-> (status, parsed_or_None, headers_dict). Never raises on HTTP status."""
+    require_https_base(base_url)
+    if not path.startswith("/"):
+        raise OperationalError("GitLab API path must start with '/'.")
     url = base_url.rstrip("/") + path
     if params:
         url += "?" + urllib.parse.urlencode(params)
-    req = urllib.request.Request(url, headers={  # noqa: S310 - https base_url from config
+    req = urllib.request.Request(url, headers={  # noqa: S310 - HTTPS base URL validated above
         "PRIVATE-TOKEN": token,
         "Accept": "application/json",
         "User-Agent": "verify-mirror/1.0 (independent referee)",
     })
     try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:  # noqa: S310 - url is built from the configured https base_url
+        opener = urllib.request.build_opener(NoRedirect())
+        with opener.open(req, timeout=HTTP_TIMEOUT) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             try:
                 parsed = json.loads(raw) if raw.strip() else None
@@ -384,15 +410,10 @@ def api_request(base_url, path, token, params=None):
                 parsed = None
             return resp.getcode(), parsed, dict(resp.headers.items())
     except urllib.error.HTTPError as exc:
-        try:
-            body = exc.read().decode("utf-8", errors="replace")[:300]
-        except Exception:  # noqa: BLE001
-            body = ""
-        return exc.code, {"_body": body}, dict(exc.headers.items() if exc.headers else {})
-    except urllib.error.URLError as exc:
-        raise OperationalError(f"cannot reach {base_url}: {exc.reason}") from exc
+        with exc:
+            return exc.code, None, {}
     except OSError as exc:
-        raise OperationalError(f"cannot reach {base_url}: {exc}") from exc
+        raise OperationalError(f"GitLab HTTPS request failed: {type(exc).__name__}.") from None
 
 
 def check_liveness(base_url, token):
@@ -422,12 +443,9 @@ def paginate(base_url, path, token, params, what):
         p.update({"per_page": str(PER_PAGE), "page": page})
         status, body, headers = api_request(base_url, path, token, p)
         if status != 200:
-            snippet = ""
-            if isinstance(body, dict):
-                snippet = str(body.get("_body", ""))[:200]
             raise OperationalError(
                 f"{what}: HTTP {status} on page {page} of {path} — "
-                f"result is UNKNOWN, not zero. {snippet}")
+                "result is UNKNOWN, not zero.")
         if not isinstance(body, list):
             raise OperationalError(f"{what}: unexpected payload (not a list)")
         items.extend(body)
@@ -681,12 +699,9 @@ def enumerate_via_groups(base_url, token):
 
 
 def probe_rename(base_url, token, old_path):
-    """GitLab follows its own rename redirect.
+    """Recognize a rename only from a direct 200 with the current path.
 
-    GET /api/v4/projects/:url_encoded_old_path returns 200 with the CURRENT
-    path for a renamed project. Probing this before reporting a missing or
-    orphan count is mandatory: a prior audit reported 212 missing when 16 of
-    them were renames already on disk.
+    A redirect is UNKNOWN, never followed and never classified as deleted.
 
     -> dict(status, verdict in {renamed, same_path, deleted, unknown},
             current_path)
@@ -708,11 +723,10 @@ def probe_rename(base_url, token, old_path):
 # ---------------------------------------------------------------------------
 def verify_instance(inst, tokens, all_local, args):
     name = inst.get("name") or "?"
-    url = (inst.get("url") or "").rstrip("/")
-    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    url = inst.get("url")
     token_var = inst.get("token_env") or ""
     res = {
-        "name": name, "url": url, "host": host, "token_var": token_var,
+        "name": name, "url": "", "host": "", "token_var": token_var,
         "status": VERDICT_UNKNOWN, "severity": "unknown",
         "unknown_reasons": [],
         "counts": {}, "missing": [], "excluded_by_policy": [],
@@ -726,11 +740,9 @@ def verify_instance(inst, tokens, all_local, args):
         res["unknown_reasons"].append(
             f"token variable {token_var} not present in {ENV_FILE} or environment")
         return res
-    if not host:
-        res["unknown_reasons"].append(f"instance url is unusable: {url!r}")
-        return res
-
     try:
+        host = require_https_base(url).hostname
+        res.update(url=url.rstrip("/"), host=host)
         alive, probes, meta = check_liveness(url, token)
         res["liveness_probes"] = probes
         if not alive:

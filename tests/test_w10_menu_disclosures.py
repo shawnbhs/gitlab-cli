@@ -44,7 +44,7 @@ import setup as setup_mod
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 HOST = "git.example.net"
-BASE = "http://" + HOST
+BASE = "https://" + HOST
 
 GROUPS = [
     {"id": 1, "path": "alpha", "full_path": "alpha", "visibility": "private"},
@@ -292,7 +292,8 @@ class TheInstanceListingCanBeUnknownToo(MenuHarness):
         setup_mod._remote_projects = boom
         _r, out = self.run_menu()
         self.assertIn("instance project list UNKNOWN", out)
-        self.assertIn("ApiError", out)
+        self.assertIn(f"HTTP 500: nope ({HOST})", out)
+        self.assertIn("orphan sweep was SKIPPED", out)
 
     def test_the_flat_listing_is_fetched_exactly_once_per_screen(self):
         calls = []

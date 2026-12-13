@@ -19,8 +19,10 @@
 import os
 import unittest
 
-from _bootstrap import TempTreeTestCase, fake_cfg, fake_projects, git
+from _bootstrap import HOST, TempTreeTestCase, fake_cfg, fake_projects, git
 import clone as clone_mod
+
+BASE = f"https://{HOST}"
 
 
 def _resolve_health_check():
@@ -71,7 +73,7 @@ class HealthPredicateTests(TempTreeTestCase):
         self.assertFalse(self.fn(os.path.join(self.dest, "nope")))
 
     def test_empty_repo_with_no_commits_is_still_healthy(self):
-        p = self.make_repo("initech/e", origin="http://git.example.net/initech/e.git",
+        p = self.make_repo("initech/e", origin=f"{BASE}/initech/e.git",
                            commit=False)
         self.assertTrue(self.fn(p), "a freshly-initialised repo is a valid repo")
 
@@ -102,10 +104,12 @@ class ProcessGroupResumeTests(TempTreeTestCase):
         return True
 
     def _run_group(self, projects, local_path):
+        for project in projects:
+            project["http_url_to_repo"] = f"{BASE}/{project['path_with_namespace']}.git"
         clone_mod.get_projects = lambda url, headers, gid: projects
         clone_mod._session_stats.update({"cloned": 0, "failed": 0, "skipped": 0})
-        return clone_mod._process_group(fake_cfg(), {"id": 1, "path": "initech"},
-                                        local_path)
+        return clone_mod._process_group(fake_cfg(url=BASE),
+                                        {"id": 1, "path": "initech"}, local_path)
 
     def test_a_broken_clone_is_not_silently_skipped(self):
         projects = fake_projects("initech/broken")
@@ -135,7 +139,7 @@ class ProcessGroupResumeTests(TempTreeTestCase):
         p = os.path.join(local, "ok")
         os.makedirs(p, exist_ok=True)
         git("init", "-q", p)
-        git("remote", "add", "origin", "http://git.example.net/initech/ok.git", cwd=p)
+        git("remote", "add", "origin", f"{BASE}/initech/ok.git", cwd=p)
         errors = self._run_group(projects, local)
         self.assertEqual(self.attempted, [],
                          "a healthy repo was re-cloned — resume is broken")

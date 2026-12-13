@@ -7,8 +7,8 @@
 # exception into None and probe() printed "Network error — check your
 # VPN/internet" for a DNS failure, a timeout, a refused port and an untrusted
 # TLS certificate alike — four different fixes behind one sentence. probe()
-# now keeps the transport error's own text and tags the result with an
-# error_catalog code, so every screen can print one "Title — cause → fix" line.
+# reports a safe transport diagnosis and catalog code without copying URLs or
+# remote error details into the result.
 
 import os
 import json
@@ -90,23 +90,27 @@ def clear_cache(instance_name: str = None):
 
 # ─── Probe ─────────────────────────────────────────────────────────────────────
 
-def _describe_exc(exc: Exception, token: str = "") -> str:
-    """'<ExceptionType>: <message>' — the type name is what error_catalog keys
-    on (ReadTimeout, SSLError, ProxyError, ConnectionError). The token never
-    travels in a URL here, but scrub it anyway: this text reaches the screen."""
-    text = f"{type(exc).__name__}: {exc}"
-    if token and token in text:
-        text = text.replace(token, _creds.mask(token))
-    return text
-
-
 def _request(url: str, headers: dict, params: dict = None, timeout: int = 12):
     """(response, '') on an HTTP answer, (None, reason) on a transport failure."""
+    # instances imports caps; import its URL policy only when making a request.
+    from instances import InstanceURLError, _require_https_url
+
+    try:
+        url = _require_https_url(url)
+    except InstanceURLError as exc:
+        return None, str(exc)
     try:
         return requests.get(url, headers=headers, params=params,
                             timeout=timeout, allow_redirects=False), ""
+    except requests.ConnectionError as exc:
+        if any(word in str(exc).lower() for word in (
+            "nameresolutionerror", "failed to resolve", "name or service not known",
+            "temporary failure in name resolution", "getaddrinfo failed", "nodename nor servname",
+        )) and not isinstance(exc, (requests.exceptions.SSLError, requests.exceptions.ProxyError)):
+            return None, "Could not resolve host"
+        return None, f"{type(exc).__name__}: request failed"
     except Exception as exc:                # noqa: BLE001 - reason is returned
-        return None, _describe_exc(exc, (headers or {}).get("PRIVATE-TOKEN", ""))
+        return None, f"{type(exc).__name__}: request failed"
 
 
 def _get(url: str, headers: dict, params: dict = None, timeout: int = 12):
@@ -144,7 +148,8 @@ def probe(url: str, token: str) -> dict:
     error_catalog code), `error_line` ("Title — cause → fix") and, where the
     catalog's generic cause would mislead, `error_cause`.
     """
-    url     = url.rstrip("/")
+    from instances import InstanceURLError, _require_https_url
+
     headers = {"PRIVATE-TOKEN": token}
     caps    = {k: False for k in CAP_LABELS}
     info    = {
@@ -158,6 +163,13 @@ def probe(url: str, token: str) -> dict:
         # Probing with an empty token answers 401 and blames a token that was
         # never set. Say what is actually wrong, without a network call.
         return _fail(info, "No token is set for this GitLab", code="token_missing")
+
+    # Validate the base before append: otherwise a missing host may be mistaken
+    # for the first segment of the API path.
+    try:
+        url = _require_https_url(url)
+    except InstanceURLError as exc:
+        return _fail(info, str(exc), title="Invalid GitLab URL")
 
     # 1) Who am I?
     r, err = _request(f"{url}/api/v4/user", headers)
@@ -173,24 +185,23 @@ def probe(url: str, token: str) -> dict:
                      cause="The token was refused: it lacks the api/read_user "
                            "scope, or the account is blocked.")
     if sc == 404:
-        return _fail(info, f"HTTP 404 Not Found at {url}/api/v4/user",
+        return _fail(info, "HTTP 404 Not Found at /api/v4/user",
                      code="not_found",
-                     cause=f"{url} has no GitLab API at /api/v4 — it is not "
-                           f"the GitLab root address.")
+                     cause="The configured HTTPS URL has no GitLab API at /api/v4.")
+    if 300 <= sc < 400:
+        return _fail(info, f"HTTP {sc} redirect refused from /api/v4/user. "
+                           "Configure the canonical HTTPS URL.")
     if sc != 200:
-        reason = getattr(r, "reason", "") or ""
-        return _fail(info, f"HTTP {sc} {reason}".strip() + " from /api/v4/user")
+        return _fail(info, f"HTTP {sc} from /api/v4/user")
 
     try:
         me = r.json()
         if not isinstance(me, dict):
             raise ValueError("not an object")
     except ValueError:
-        return _fail(info, f"HTTP 200 from {url}/api/v4/user but the answer "
-                           f"is not GitLab JSON",
+        return _fail(info, "HTTP 200 from /api/v4/user but the answer is not GitLab JSON",
                      title="Not a GitLab API",
-                     cause=f"{url} answered with a non-API page (a login "
-                           f"page or a proxy), not GitLab's /api/v4.")
+                     cause="The configured URL answered with a non-API page, not GitLab's /api/v4.")
     info.update(
         ok=True,
         user=me.get("name", ""),
@@ -210,6 +221,13 @@ def probe(url: str, token: str) -> dict:
         elif 300 <= resp.status_code < 400 or resp.status_code >= 500:
             info["warnings"].append(
                 f"{label}: {_creds.catalog_line(f'HTTP {resp.status_code}')}")
+
+    def _count(label: str, response) -> int:
+        try:
+            return max(0, int(response.headers.get("X-Total", 0) or 0))
+        except (ValueError, TypeError):
+            info["warnings"].append(f"{label}: GitLab returned an invalid X-Total header.")
+            return 0
 
     # 2) Token scopes (GitLab >= 14.x) — not every instance exposes them
     r, err = _request(f"{url}/api/v4/personal_access_tokens/self", headers)
@@ -233,7 +251,7 @@ def probe(url: str, token: str) -> dict:
     r, err = _request(f"{url}/api/v4/groups", headers,
                       {"top_level_only": True, "per_page": 1})
     if r is not None and r.status_code == 200:
-        info["top_groups"] = int(r.headers.get("X-Total", 0) or 0)
+        info["top_groups"] = _count("group count", r)
     else:
         _note("group count", r, err)
 
@@ -241,7 +259,7 @@ def probe(url: str, token: str) -> dict:
     r, err = _request(f"{url}/api/v4/users", headers,
                       {"per_page": 1, "active": True})
     if r is not None and r.status_code == 200:
-        total = int(r.headers.get("X-Total", 0) or 0)
+        total = _count("user listing", r)
         # A non-admin only ever sees themselves
         caps["all_users"] = info["is_admin"] or total > 1
     else:

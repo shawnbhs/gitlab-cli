@@ -33,7 +33,7 @@ import _error_log_guard  # noqa: E402,F401
 REAL_MASTER_GROUPS = os.path.join(PROJECT_ROOT, "MasterGroups")
 
 HOST = "git.example.net"
-BASE = f"http://{HOST}"
+BASE = f"https://{HOST}"
 
 
 def git(*args, cwd=None):

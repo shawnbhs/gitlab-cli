@@ -12,6 +12,7 @@ import os
 import sys
 import traceback
 from collections import Counter
+from contextvars import ContextVar
 from urllib.parse import unquote, urlsplit
 
 import caps
@@ -338,7 +339,7 @@ def _reconcile_renames(cfg: dict, gpath: str, dest: str, index: dict = None):
     try:
         rows = fn(cfg, gpath, _clone_dest(cfg, gpath, dest, index))
     except Exception as exc:               # noqa: BLE001 - Sync must still run
-        print_warn(f"Rename check skipped for {gpath}: {exc}")
+        print_warn(f"Rename check skipped for {_redacted(gpath)}: {_catalog_text(exc)}")
         return index
     reason = getattr(_clone, "REASON_RENAMED", "renamed_upstream")
     moved = any(isinstance(r, dict) and r.get("reason") == reason
@@ -348,7 +349,7 @@ def _reconcile_renames(cfg: dict, gpath: str, dest: str, index: dict = None):
     try:
         return scan_dest(dest)
     except Exception as exc:               # noqa: BLE001
-        print_warn(f"Rescan after rename failed for {gpath}: {exc}")
+        print_warn(f"Rescan after rename failed for {_redacted(gpath)}: {_catalog_text(exc)}")
         return index
 
 
@@ -366,14 +367,14 @@ def _prune_leftovers(cfg: dict, gpath: str, dest: str, index: dict = None):
     try:
         rows = fn(cfg, gpath, _clone_dest(cfg, gpath, dest, index))
     except Exception as exc:               # noqa: BLE001 - never fail Sync
-        print_warn(f"Leftover cleanup skipped for {gpath}: {exc}")
+        print_warn(f"Leftover cleanup skipped for {_redacted(gpath)}: {_catalog_text(exc)}")
         return index
     if not rows or index is None:
         return index
     try:
         return scan_dest(dest)
     except Exception as exc:               # noqa: BLE001
-        print_warn(f"Rescan after cleanup failed for {gpath}: {exc}")
+        print_warn(f"Rescan after cleanup failed for {_redacted(gpath)}: {_catalog_text(exc)}")
         return index
 
 
@@ -440,7 +441,7 @@ def group_coverage(cfg: dict, group: dict, index: dict) -> dict:
         # list printed the same icon as a fully mirrored one. The failure is
         # carried out of here now and the icon says UNKNOWN.
         projects = []
-        error = "%s: %s" % (exc.__class__.__name__, exc)
+        error = _catalog_text(exc)
 
     # Projects GitLab has scheduled for deletion are outside `total` (D5);
     # their count travels with the dict so the screen can say so.
@@ -455,7 +456,7 @@ def group_coverage(cfg: dict, group: dict, index: dict) -> dict:
     complete = (not error) and bool(getattr(projects, "complete", True))
     if not complete and not error:
         err = getattr(projects, "error", None)
-        error = str(err) if err else "the project listing did not complete"
+        error = _catalog_text(err) if err else "the project listing did not complete"
 
     return {"icon": (cov.status_icon(cloned, total) if complete
                      else UNKNOWN_ICON),
@@ -502,7 +503,7 @@ def _instance_projects(cfg: dict):
     try:
         return setup_mod._remote_projects(cfg)
     except Exception as exc:               # noqa: BLE001 - the menu must draw
-        return None, "%s: %s" % (exc.__class__.__name__, exc)
+        return None, _catalog_text(exc)
 
 
 def _instance_orphans(cfg: dict, index: dict, projects, probe: bool = True):
@@ -557,7 +558,7 @@ def _print_listing_disclosures(covmap: dict, proj_note: str,
         print(f"  {DIM}listing scope: {note}{RESET}")
 
     if proj_note:
-        print(f"  {YELLOW}instance project list UNKNOWN — {proj_note}{RESET}")
+        print(f"  {YELLOW}instance project list UNKNOWN — {_redacted(proj_note)}{RESET}")
         print(f"  {DIM}the orphan sweep was SKIPPED: comparing clones against "
               f"an unknown project list would call healthy clones orphans"
               f"{RESET}")
@@ -567,7 +568,7 @@ def _print_listing_disclosures(covmap: dict, proj_note: str,
         print(f"  {RED}❓ {len(bad)} group listing(s) did not complete — their "
               f"projects are NOT in the totals above:{RESET}")
         for _gid, c in bad:
-            print(f"    {DIM}{c.get('error') or 'reason not recorded'}{RESET}")
+            print(f"    {DIM}{_redacted(c.get('error') or 'reason not recorded')}{RESET}")
 
     if new_failures:
         print(f"  {YELLOW}⚠ {_failure_summary(new_failures)}{RESET}"
@@ -580,10 +581,11 @@ def _failure_summary(failures: list) -> str:
     The title comes from error_catalog, so it is the same title the Error Log
     shows for the same message. The full URLs are behind the `o` key (D7).
     """
-    infos = [error_catalog.explain(str(f)) for f in failures]
+    texts = [_catalog_text(f) for f in failures]
+    infos = [error_catalog.explain(text) for text in texts]
     title, _n = Counter(i.title for i in infos).most_common(1)[0]
     if all(i.code == "unknown" for i in infos):
-        title = error_catalog.summarize(str(failures[0]), 80)
+        title = error_catalog.summarize(texts[0], 80)
     return (f"{len(failures)} API failure(s) were recorded while building "
             f"this screen — {title}")
 
@@ -635,8 +637,9 @@ def _print_screen_details(orphans, failures):
         print(f"\n  {YELLOW}{len(failures)} API failure(s) recorded while "
               f"building the group list:{RESET}")
         for err in failures:
-            print(f"    {_redacted(str(err))}")
-            print(f"      {DIM}{error_catalog.one_line(str(err))}{RESET}")
+            text = _catalog_text(err)
+            print(f"    {text}")
+            print(f"      {DIM}{error_catalog.one_line(text)}{RESET}")
     print_separator()
     try:
         input(f"{DIM}  Press Enter to return to the group list…{RESET}")
@@ -1019,6 +1022,7 @@ def pick_main_menu(cfg: dict, info: dict) -> str:
 
 
 INSTANCE_ENV = "GITLAB_CLI_INSTANCE"
+_DIAGNOSTIC_TOKEN: ContextVar[str] = ContextVar("diagnostic_token", default="")
 
 
 def _activate_instance(cfg: dict) -> None:
@@ -1029,6 +1033,7 @@ def _activate_instance(cfg: dict) -> None:
     belong to the instance on screen instead of to every instance ever used.
     Child processes inherit it, which is the point of using the environment.
     """
+    _DIAGNOSTIC_TOKEN.set((cfg or {}).get("token") or "")
     name = (cfg or {}).get("name") or (cfg or {}).get("url") or ""
     if name:
         os.environ[INSTANCE_ENV] = name
@@ -1043,7 +1048,7 @@ def _show_instance_banner(cfg: dict, info: dict):
         print_info(f"Access   : {caps.role_label(info)}"
                    f"  {DIM}({info.get('top_groups', 0)} top-level groups){RESET}")
     elif info.get("error"):
-        print_warn(f"Token    : {info['error']}")
+        print_warn(f"Token    : {_redacted(info['error'])}")
 
 
 def _remotes_scope_and_repos(cfg: dict, dest: str):
@@ -1151,7 +1156,7 @@ def _bulk_failure(kind: str, gpath: str, exc: BaseException) -> dict:
     if isinstance(exc, ApiError):
         headline, _todo = _api_error_advice(exc)
         host, endpoint  = _endpoint_of(getattr(exc, "url", "") or "")
-        detail = _redacted(getattr(exc, "message", "") or str(exc))
+        detail = _redacted(getattr(exc, "message", "")) or _catalog_text(exc)
         status = getattr(exc, "status", None)
     else:
         headline = (f"stopped on an unexpected internal error: "
@@ -1160,6 +1165,7 @@ def _bulk_failure(kind: str, gpath: str, exc: BaseException) -> dict:
         detail = _redacted(str(exc) or type(exc).__name__)
         status = None
     info = error_catalog.explain(_catalog_text(exc))
+    gpath = _redacted(gpath)
 
     print(f"\n{RED}✖  {kind} FAILED for {gpath}{RESET}")
     print(f"   {DIM}reason   :{RESET} {headline}")
@@ -1173,14 +1179,14 @@ def _bulk_failure(kind: str, gpath: str, exc: BaseException) -> dict:
     logged = False
     try:
         from errors import log_error
-        log_error(f"{kind}: {gpath}",
+        log_error(_redacted(f"{kind}: {gpath}"),
                   f"{headline} [{type(exc).__name__}] "
                   f"host={host or '?'} endpoint={endpoint or '?'} "
                   f"detail={detail}")
         logged = True
     except Exception as log_exc:        # noqa: BLE001 - reported, not hidden
         print(f"   {YELLOW}⚠  could not write the error log: "
-              f"{type(log_exc).__name__}: {log_exc}{RESET}")
+              f"{type(log_exc).__name__}{RESET}")
 
     return {"group": gpath, "exc": type(exc).__name__, "status": status,
             "headline": headline, "detail": detail, "logged": logged,
@@ -1189,7 +1195,7 @@ def _bulk_failure(kind: str, gpath: str, exc: BaseException) -> dict:
 
 def _api_error_lines(api_errors: list, shown: int = 5) -> list:
     """One dim line per distinct API error message, most frequent first."""
-    counts = Counter(str(e) for e in api_errors)
+    counts = Counter(_catalog_text(e) for e in api_errors)
     lines = [f"   {DIM}✖ {msg}" + (f"  (×{n})" if n > 1 else "") + RESET
              for msg, n in counts.most_common(shown)]
     if len(counts) > shown:
@@ -1486,7 +1492,7 @@ def interactive_mode(cfg: dict):
         if gcov.get("note"):
             print(f"  {DIM}listing scope: {gcov['note']}{RESET}")
         if gcov.get("error"):
-            print(f"  {RED}listing failure: {gcov['error']}{RESET}")
+            print(f"  {RED}listing failure: {_redacted(gcov['error'])}{RESET}")
         # W10. Was a hard-coded "404 on the server" for every orphan, which
         # was wrong for the many that are RENAMED and answer 200 at their
         # old path. Each record now states what the server actually said.
@@ -1766,7 +1772,7 @@ def print_usage():
                                       (same engine as the MCP server);
                                       `gitlab-cli report --help` lists them
 
-{DIM}  --debug (or GITLAB_CLI_DEBUG=1) prints the full Python traceback after
+{DIM}  --debug (or GITLAB_CLI_DEBUG=1) prints a redacted Python traceback after
   the plain-language error. Everyday users never need it; it is what you
   attach to a bug report.{RESET}
 
@@ -1876,7 +1882,7 @@ def _cmd_harden_perms(cfg: dict, argv: list):
     if errs:
         print_warn(f"{len(errs)} path(s) could not be read or changed")
         for e in errs[:10]:
-            print(f"    {DIM}{e}{RESET}")
+            print(f"    {DIM}{_redacted(e)}{RESET}")
     if dry:
         print(f"  {DIM}nothing was modified — re-run without --dry-run to "
               f"apply{RESET}")
@@ -1915,7 +1921,7 @@ _DEBUG_FLAGS = ("--debug", "--traceback")
 
 
 def _debug_enabled(args=None) -> bool:
-    """Developer escape hatch: full traceback on demand, never by default.
+    """Developer escape hatch: redacted traceback on demand, never by default.
 
     Justification for having one at all: without it, hiding the traceback
     would make the tool *harder* to debug than before this change -- the
@@ -1947,16 +1953,19 @@ def _endpoint_of(url: str) -> tuple:
         return ("", "")
     if "/api/v4/" in path:
         path = "/api/v4/" + path.split("/api/v4/", 1)[1]
-    return (host, path)
+    return (_redacted(host), _redacted(path))
 
 
 def _redacted(text: str) -> str:
     """Never let a token reach the terminal or the log, even via a URL."""
     try:
-        from errors import redact
-        return redact(str(text))
-    except Exception:
-        return str(text)
+        value = str(text)
+        token = _DIAGNOSTIC_TOKEN.get()
+        if token:
+            value = value.replace(token, "[REDACTED]")
+        return errors.redact(value)
+    except Exception:  # noqa: BLE001 - never fall back to raw diagnostics
+        return "[diagnostic redaction failed]"
 
 
 def _api_error_advice(exc: ApiError) -> tuple:
@@ -1999,10 +2008,23 @@ def _api_error_advice(exc: ApiError) -> tuple:
 
 
 def _catalog_text(exc: BaseException) -> str:
-    """The text error_catalog classifies for `exc` (ApiError str has HTTP nnn)."""
+    """Safe, unshortened input to error_catalog and failure displays."""
     if isinstance(exc, ApiError):
-        return str(exc)
-    return f"{type(exc).__name__}: {exc}"
+        # ApiError.__str__ uses a pre-truncated URL. Redact the original
+        # components instead; a fragment may no longer match the secret rule.
+        head = f"HTTP {exc.status}" if exc.status else "API error"
+        host, endpoint = _endpoint_of(exc.url)
+        where = f" ({host}{endpoint})" if host or endpoint else ""
+        return f"{head}: {_redacted(exc.message)}{where}"
+    return _redacted(f"{type(exc).__name__}: {exc}")
+
+
+def _print_redacted_traceback(exc: BaseException, out) -> None:
+    # Keep frame information without rendering raw exception chains or locals.
+    frames = "".join(traceback.format_tb(exc.__traceback__))
+    print("Traceback (most recent call last):", file=out)
+    print(_redacted(frames), end="", file=out)
+    print(_catalog_text(exc), file=out)
 
 
 def _describe_failure(exc: BaseException) -> dict:
@@ -2018,7 +2040,7 @@ def _describe_failure(exc: BaseException) -> dict:
     if isinstance(exc, ApiError):
         title, todo = _api_error_advice(exc)
         fix = todo[0]
-        detail = _redacted(getattr(exc, "message", "") or str(exc))
+        detail = _redacted(getattr(exc, "message", "")) or _catalog_text(exc)
     else:
         name = type(exc).__name__
         title = (f"{info.title} ({name})" if known else
@@ -2044,7 +2066,7 @@ def _print_failure_block(d: dict, context: str, out) -> None:
     if d["host"] or d["endpoint"]:
         print(f"   {DIM}at       :{RESET} {d['host']}{d['endpoint']}",
               file=out)
-    print(f"   {DIM}command  :{RESET} {context}", file=out)
+    print(f"   {DIM}command  :{RESET} {_redacted(context)}", file=out)
     print(f"   {BOLD}What to do:{RESET} {d['fix']}", file=out)
 
 
@@ -2059,8 +2081,8 @@ def _log_recoverable(exc: BaseException, context: str) -> bool:
     try:
         from errors import log_error
         host, endpoint = _endpoint_of(getattr(exc, "url", "") or "")
-        detail = _redacted(getattr(exc, "message", "") or str(exc))
-        log_error(context, f"{type(exc).__name__} host={host or '?'} "
+        detail = _redacted(getattr(exc, "message", "")) or _catalog_text(exc)
+        log_error(_redacted(context), f"{type(exc).__name__} host={host or '?'} "
                            f"endpoint={endpoint or '?'} detail={detail}")
         return True
     except Exception as log_exc:            # noqa: BLE001 - reported, not hidden
@@ -2086,8 +2108,7 @@ def _report_recoverable(exc: BaseException, context: str):
     print(f"   {DIM}{logged}the menu is still open — nothing on disk was "
           f"changed{RESET}", file=sys.stderr)
     if _debug_enabled():
-        traceback.print_exception(type(exc), exc, exc.__traceback__,
-                                  file=sys.stderr)
+        _print_redacted_traceback(exc, sys.stderr)
     print("", file=sys.stderr)
 
 
@@ -2107,7 +2128,7 @@ def _report_fatal(exc: BaseException, context: str, debug: bool) -> int:
     # The record keeps the full (redacted) detail; only the screen is short.
     try:
         from errors import log_error
-        log_error(context, f"{d['title']} [{type(exc).__name__}] "
+        log_error(_redacted(context), f"{d['title']} [{type(exc).__name__}] "
                            f"host={d['host'] or '?'} "
                            f"endpoint={d['endpoint'] or '?'} "
                            f"detail={d['detail']}")
@@ -2115,13 +2136,13 @@ def _report_fatal(exc: BaseException, context: str, debug: bool) -> int:
               f"(Error Log){RESET}", file=out)
     except Exception as log_exc:            # noqa: BLE001 - reported, not hidden
         print(f"   {YELLOW}⚠  could not write the error log: "
-              f"{type(log_exc).__name__}: {log_exc}{RESET}", file=out)
+              f"{type(log_exc).__name__}{RESET}", file=out)
 
     if debug:
         print(f"\n   {DIM}--- traceback (--debug) ---{RESET}", file=out)
-        traceback.print_exception(type(exc), exc, exc.__traceback__, file=out)
+        _print_redacted_traceback(exc, out)
     else:
-        print(f"   {DIM}--debug (or GITLAB_CLI_DEBUG=1) shows the full "
+        print(f"   {DIM}--debug (or GITLAB_CLI_DEBUG=1) shows a redacted "
               f"traceback{RESET}", file=out)
     print("", file=out)
     return code
@@ -2134,6 +2155,7 @@ def main() -> int:
     args    = _strip_debug_flag(argv)
     context = "gitlab-cli " + (" ".join(args) if args else "(interactive)")
 
+    token_state = _DIAGNOSTIC_TOKEN.set("")
     try:
         _run(args)
     except KeyboardInterrupt:
@@ -2146,6 +2168,8 @@ def main() -> int:
         return _report_fatal(exc, context, debug)
     except Exception as exc:                # noqa: BLE001 - this IS the boundary
         return _report_fatal(exc, context, debug)
+    finally:
+        _DIAGNOSTIC_TOKEN.reset(token_state)
     return EXIT_OK
 
 

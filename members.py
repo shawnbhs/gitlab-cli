@@ -34,6 +34,7 @@ import api
 import error_catalog
 from api import ApiError, PagedResult
 from errors import log_error
+from instances import InstanceURLError, _require_https_url
 from printer import (
     print_section, print_info, print_warn, print_error,
     print_separator, menu_key, print_unknown_choice,
@@ -113,8 +114,7 @@ def _failure_line(status: int, message: str, path: str = "") -> str:
     info = error_catalog.explain(_catalog_text(status, message))
     fix = (_fix_for_403(path) if status == 403 else None) or info.fix
     if info.code == "unknown":
-        # The catalog did not recognise it. Say what GitLab actually said
-        # rather than "unknown error".
+        # Keep the status and safe diagnostic when the catalog has no match.
         title = f"GitLab API error (HTTP {status})" if status else "Request failed"
         cause = error_catalog.summarize(message, 110) or "no detail was returned"
         return f"{title} — {cause} → {fix}"
@@ -128,19 +128,32 @@ def _api_error_line(err) -> str:
     return _failure_line(status, message, getattr(err, "url", ""))
 
 
-def _response_detail(res) -> str:
-    """The informative part of an error response body (never head-cut)."""
-    reason = getattr(res, "reason", "") or ""
-    body = error_catalog.summarize(getattr(res, "text", "") or "")
-    return " ".join(p for p in (reason, body) if p) or "no response body"
+def _response_detail(status: int) -> str:
+    # Response reason/body can echo credentials or submitted account fields.
+    if 300 <= status < 400:
+        return "Redirect refused. Configure the canonical HTTPS URL in Instances."
+    return "GitLab did not return the expected status."
+
+
+def _request(send, cfg: dict, path: str, *, timeout: int = 15, **kwargs):
+    base = _require_https_url(cfg.get("url"))
+    return send(f"{base}/api/v4/{path}", headers=cfg["headers"], timeout=timeout,
+                allow_redirects=False, **kwargs)
+
+
+def _transport_detail(exc: Exception) -> str:
+    if isinstance(exc, InstanceURLError):
+        return str(exc)
+    return f"{type(exc).__name__}: request failed"
 
 
 def _report_write_failure(context: str, path: str, res=None, exc=None) -> None:
     """Log and print one catalog line for a failed WRITE (grant/revoke/edit)."""
     if exc is not None:
-        status, message = 0, f"{type(exc).__name__}: {exc}"
+        status, message = 0, _transport_detail(exc)
     else:
-        status, message = res.status_code, _response_detail(res)
+        status = res.status_code
+        message = _response_detail(status)
     log_error(context, _catalog_text(status, message))
     print_error(f"Not changed. {_failure_line(status, message, path)}")
 
@@ -218,7 +231,7 @@ def _can_list_all_users(cfg: dict) -> bool:
         info = caps.get(cfg)
     except Exception as exc:   # caps must never take the Members screen down
         print_warn("Admin check failed: "
-                   + _failure_line(0, f"{type(exc).__name__}: {exc}"))
+                   + _failure_line(0, _transport_detail(exc)))
         return False
     if not info.get("ok"):
         detail = info.get("error") or "capability probe did not complete"
@@ -236,14 +249,11 @@ def _can_list_all_users(cfg: dict) -> bool:
 def _fetch_one(cfg: dict, path: str) -> tuple:
     """(data, None) on success, (None, catalog_line) on any failure."""
     try:
-        res = requests.get(
-            f"{cfg['url']}/api/v4/{path}",
-            headers=cfg["headers"], timeout=15, allow_redirects=False
-        )
-    except requests.RequestException as exc:
-        return None, _failure_line(0, f"{type(exc).__name__}: {exc}", path)
+        res = _request(requests.get, cfg, path)
+    except (InstanceURLError, requests.RequestException) as exc:
+        return None, _failure_line(0, _transport_detail(exc), path)
     if res.status_code != 200:
-        return None, _failure_line(res.status_code, _response_detail(res), path)
+        return None, _failure_line(res.status_code, _response_detail(res.status_code), path)
     try:
         return res.json(), None
     except ValueError:
@@ -1057,24 +1067,19 @@ def cmd_project_permissions(cfg: dict, user: dict):
         print_info("Cancelled; no change.")
         return
     endpoint = f"projects/{pid}/members" + (f"/{user_id}" if member else "")
-    url = f"{cfg['url']}/api/v4/{endpoint}"
     context = f"members:project:{verb}:project_{pid}:user_{user_id}"
     try:
         if action == "2":
-            response = requests.delete(url, headers=cfg["headers"], timeout=15,
-                                       allow_redirects=False)
+            response = _request(requests.delete, cfg, endpoint)
             success = (204,)
         elif member:
-            response = requests.put(url, headers=cfg["headers"],
-                                    json={"access_level": level}, timeout=15,
-                                    allow_redirects=False)
+            response = _request(requests.put, cfg, endpoint, json={"access_level": level})
             success = (200,)
         else:
-            response = requests.post(url, headers=cfg["headers"],
-                                     json={"user_id": user_id, "access_level": level},
-                                     timeout=15, allow_redirects=False)
+            response = _request(requests.post, cfg, endpoint,
+                                json={"user_id": user_id, "access_level": level})
             success = (201,)
-    except requests.RequestException as exc:
+    except (InstanceURLError, requests.RequestException) as exc:
         _report_write_failure(context, endpoint, exc=exc)
         return
     if response.status_code in success:
@@ -1266,19 +1271,16 @@ def _pick_role() -> int | None:
 def _set_group_member(cfg: dict, gid: int, user_id: int,
                       access_level: int, name: str, gpath: str):
     path = f"groups/{gid}/members"
-    url = f"{cfg['url']}/api/v4/{path}"
-    context = f"members:set:{gpath}:user_{user_id}"
+    context = f"members:set:group_{gid}:user_{user_id}"
     try:
         # Try add first
-        res = requests.post(url, headers=cfg["headers"],
-                            json={"user_id": user_id, "access_level": access_level},
-                            timeout=15, allow_redirects=False)
+        res = _request(requests.post, cfg, path,
+                       json={"user_id": user_id, "access_level": access_level})
         if res.status_code == 409:
             # Already member → update
-            res = requests.put(f"{url}/{user_id}", headers=cfg["headers"],
-                               json={"access_level": access_level}, timeout=15,
-                               allow_redirects=False)
-    except requests.RequestException as e:
+            res = _request(requests.put, cfg, f"{path}/{user_id}",
+                           json={"access_level": access_level})
+    except (InstanceURLError, requests.RequestException) as e:
         _report_write_failure(context, path, exc=e)
         return
     if res.status_code in (200, 201):
@@ -1297,12 +1299,10 @@ def _revoke_group_member(cfg: dict, gid: int, user_id: int, name: str, gpath: st
         print(f"  {DIM}Cancelled.{RESET}")
         return
     path = f"groups/{gid}/members/{user_id}"
-    context = f"members:revoke:{gpath}:user_{user_id}"
+    context = f"members:revoke:group_{gid}:user_{user_id}"
     try:
-        res = requests.delete(f"{cfg['url']}/api/v4/{path}",
-                              headers=cfg["headers"], timeout=15,
-                              allow_redirects=False)
-    except requests.RequestException as e:
+        res = _request(requests.delete, cfg, path)
+    except (InstanceURLError, requests.RequestException) as e:
         _report_write_failure(context, path, exc=e)
         return
     if res.status_code == 204:
@@ -1419,9 +1419,8 @@ def cmd_edit_account(cfg: dict, user: dict):
     path = f"users/{user_id}"
     context = f"edit_account:user_{user_id}"
     try:
-        res = requests.put(f"{cfg['url']}/api/v4/{path}", headers=cfg["headers"],
-                           json=payload, timeout=15, allow_redirects=False)
-    except requests.RequestException as e:
+        res = _request(requests.put, cfg, path, json=payload)
+    except (InstanceURLError, requests.RequestException) as e:
         _report_write_failure(context, path, exc=e)
         return
     if res.status_code == 200:
@@ -1463,7 +1462,7 @@ def cmd_user_actions(cfg: dict, user: dict):
     if action == "b":
         return
 
-    url_base = f"{cfg['url']}/api/v4/users/{user_id}"
+    user_path = f"users/{user_id}"
 
     # The map is built PER STATE, matching exactly what was printed above.
     # It used to always contain 3=ban and 4=trust, even for a blocked user
@@ -1472,15 +1471,15 @@ def cmd_user_actions(cfg: dict, user: dict):
     # not a shortcut, it is an unrecognised input.
     if state == "active":
         actions_map = {
-            "1": ("block",      "POST",   f"{url_base}/block",      f"{name} has been blocked"),
-            "2": ("deactivate", "POST",   f"{url_base}/deactivate", f"{name} has been deactivated"),
-            "3": ("ban",        "POST",   f"{url_base}/ban",        f"{name} has been banned"),
-            "4": ("trust",      "POST",   f"{url_base}/trust",      f"{name} is now trusted"),
+            "1": ("block",      f"{name} has been blocked"),
+            "2": ("deactivate", f"{name} has been deactivated"),
+            "3": ("ban",        f"{name} has been banned"),
+            "4": ("trust",      f"{name} is now trusted"),
         }
     else:
         actions_map = {
-            "1": ("unblock",  "POST", f"{url_base}/unblock",  f"{name} has been unblocked"),
-            "2": ("activate", "POST", f"{url_base}/activate", f"{name} has been activated"),
+            "1": ("unblock",  f"{name} has been unblocked"),
+            "2": ("activate", f"{name} has been activated"),
         }
 
     if action in ("5", "6"):
@@ -1506,23 +1505,23 @@ def cmd_user_actions(cfg: dict, user: dict):
         params = {"hard_delete": action == "6"}
         context = f"user_actions:delete:user_{user_id}"
         try:
-            res = requests.delete(url_base, headers=cfg["headers"],
-                                  params=params, timeout=30, allow_redirects=False)
-        except requests.RequestException as e:
-            _report_write_failure(context, url_base, exc=e)
+            res = _request(requests.delete, cfg, user_path, params=params, timeout=30)
+        except (InstanceURLError, requests.RequestException) as e:
+            _report_write_failure(context, user_path, exc=e)
             return
         if res.status_code == 204:
             msg = "and all their contributions" if action == "6" else ""
             print(f"\n  {GREEN}✔ {name} {msg} deleted.{RESET}\n")
         else:
-            _report_write_failure(context, url_base, res=res)
+            _report_write_failure(context, user_path, res=res)
         return
 
     if action not in actions_map:
         print_unknown_choice(action, sorted(actions_map.keys()) + ["5", "6", "b"])
         return
 
-    _, method, url, success_msg = actions_map[action]
+    verb, success_msg = actions_map[action]
+    path = f"{user_path}/{verb}"
 
     # Confirm
     try:
@@ -1533,14 +1532,13 @@ def cmd_user_actions(cfg: dict, user: dict):
         print(f"  {DIM}Cancelled.{RESET}")
         return
 
-    context = f"user_actions:{actions_map[action][0]}:user_{user_id}"
+    context = f"user_actions:{verb}:user_{user_id}"
     try:
-        res = requests.request(method, url, headers=cfg["headers"], timeout=15,
-                               allow_redirects=False)
-    except requests.RequestException as e:
-        _report_write_failure(context, url, exc=e)
+        res = _request(lambda target, **kw: requests.request("POST", target, **kw), cfg, path)
+    except (InstanceURLError, requests.RequestException) as e:
+        _report_write_failure(context, path, exc=e)
         return
     if res.status_code in (200, 201, 204):
         print(f"\n  {GREEN}✔ {success_msg}{RESET}\n")
     else:
-        _report_write_failure(context, url, res=res)
+        _report_write_failure(context, path, res=res)

@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import stat
+from urllib.parse import urlsplit
 from printer import print_ok, print_warn, print_error
 from errors import log_error, redact
 
@@ -165,6 +166,28 @@ def clone_umask(mask: int = None):
         _ACTIVE_UMASK = prev
 
 
+# Keep OS/runtime settings and explicitly configured CA bundles for private
+# CAs. Never inherit credentials, Git execution overrides or TLS bypasses.
+_GIT_ENV_ALLOWLIST = (
+    "PATH", "HOME", "XDG_CONFIG_HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR",
+    "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TMP", "TEMP", "GIT_SSL_CAINFO",
+)
+
+# Applied only after checking caller argv. Git's command-scope settings
+# outrank repo-local config, including while updating fetched refs.
+_GIT_INERT_CONFIG = (
+    "-c", f"core.hooksPath={os.devnull}",
+    "-c", "core.fsmonitor=false",
+    "-c", "core.sshCommand=",
+    "-c", "core.askPass=",
+    "-c", "core.gitProxy=",
+    "-c", "core.alternateRefsCommand=",
+    "-c", "maintenance.auto=false",
+    "-c", "gc.auto=0",
+    "-c", "init.templateDir=",
+)
+
+
 def _run(args: list[str], cwd: str = None, timeout: int = GIT_TIMEOUT,
          env_extra: dict = None, umask: int = None):
     """Run git; always returns (rc, stdout, stderr) and never hangs.
@@ -190,15 +213,26 @@ def _run(args: list[str], cwd: str = None, timeout: int = GIT_TIMEOUT,
         log_error("git:unsafe-argv", detail)
         return 1, "", detail
 
-    mask = umask if umask is not None else _ACTIVE_UMASK
-    if mask is not None and os.name == "posix" and os.path.exists("/bin/sh"):
-        args = _umask_wrap(args, mask)
     env = dict(os.environ)
+    if _is_git_argv(args):
+        command = args[3:] if args[1:2] == ["-C"] else args[1:]
+        transport_policy = "GIT_CONFIG_COUNT" in (env_extra or {})
+        if transport_policy or command[:1] == ["lfs"] or command[:2] == ["ls-remote", "--get-url"]:
+            env = {key: os.environ[key] for key in _GIT_ENV_ALLOWLIST if key in os.environ}
+            env.update(GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="", SSH_ASKPASS="")
+        if transport_policy:
+            # The URL preflight still sees user/system rewrites; the actual
+            # transport must not load user/system filters, helpers or templates.
+            env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+            args = [args[0], *_GIT_INERT_CONFIG, *args[1:]]
     # Suppress the interactive username/password prompt, which would hang us.
     env.setdefault("GIT_TERMINAL_PROMPT", "0")
     env.setdefault("GIT_ASKPASS", "echo")
-    if env_extra:
-        env.update(env_extra)
+    env.update(env_extra or {})
+
+    mask = umask if umask is not None else _ACTIVE_UMASK
+    if mask is not None and os.name == "posix" and os.path.exists("/bin/sh"):
+        args = _umask_wrap(args, mask)
     try:
         r = subprocess.run(
             args, cwd=cwd, capture_output=True, text=True,
@@ -266,7 +300,7 @@ def classify(text: str) -> str:
 
 
 def inject_token(http_url: str, token: str) -> str:
-    """Put the token into the URL, for http:// as well as https:// (internal hosts use http).
+    """Build a legacy tokenized HTTPS URL; prefer process-only authentication.
 
     DANGEROUS — do not hand the result to any git command that stores a URL
     (`clone`, `remote add`, `remote set-url`, `submodule add`). Git writes
@@ -277,9 +311,8 @@ def inject_token(http_url: str, token: str) -> str:
     """
     if not token or "@" in http_url.split("//", 1)[-1].split("/", 1)[0]:
         return http_url
-    for scheme in ("https://", "http://"):
-        if http_url.startswith(scheme):
-            return f"{scheme}oauth2:{token}@{http_url[len(scheme):]}"
+    if https_origin(http_url) is not None:
+        return f"https://oauth2:{token}@{http_url[len('https://'):]}"
     return http_url
 
 
@@ -495,39 +528,58 @@ def base_url(url: str) -> str:
     return f"{scheme}://{host}/" if host else ""
 
 
+def https_origin(url: str) -> tuple[str, int] | None:
+    """Return the exact TLS host and effective port of a clean URL."""
+    if not isinstance(url, str) or any(
+        c.isspace() or ord(c) < 32 or ord(c) == 127 or c in "\\?#" for c in url
+    ):
+        return None
+    try:
+        parts = urlsplit(url)
+        if (not url.startswith("https://") or not parts.hostname or parts.username is not None
+                or not re.fullmatch(r"[A-Za-z0-9.:[\]_-]+", parts.netloc)
+                or parts.netloc.endswith(":") or parts.port == 0):
+            return None
+        return parts.hostname, parts.port or 443
+    except ValueError:
+        return None
+
+
+_AUTH_REFUSED = "Git credential requires its configured HTTPS origin, without URL rewrites"
+
+
+def _git_config_env(settings: dict[str, str]) -> dict[str, str]:
+    env = {"GIT_CONFIG_COUNT": str(len(settings)), "GIT_TERMINAL_PROMPT": "0",
+           "GIT_ASKPASS": "", "GIT_LFS_SKIP_SMUDGE": "1"}
+    for i, (key, value) in enumerate(settings.items()):
+        env[f"GIT_CONFIG_KEY_{i}"] = key
+        env[f"GIT_CONFIG_VALUE_{i}"] = value
+    return env
+
+
 def _auth_env(url: str, token: str) -> dict:
-    """Environment-only git config that carries the token for ONE git process.
-
-    GIT_CONFIG_COUNT / GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n (git >= 2.31)
-    injects config into the git process being spawned. Three properties
-    matter here:
-
-      * it is **not** copied into the new repository's .git/config — unlike
-        `git clone -c <key>=<value>`, which git deliberately persists;
-      * it lives in the environment, not in argv. /proc/<pid>/cmdline is
-        world-readable, /proc/<pid>/environ is owner-only — so this is
-        strictly less exposed than the old tokenised URL argument;
-      * the header is scoped to one exact base URL, so a redirect to a
-        different host does not carry the credential along.
-
-    The value is an HTTP Basic header, which is what GitLab expects for
-    `oauth2:<token>` over http(s).
-    """
-    base = base_url(url)
-    if not token or not base:
-        return {}
-    if any(c in token for c in _CRED_FORBIDDEN):
+    """Use a TLS-origin-scoped Basic header for a single Git HTTP operation."""
+    if not token or https_origin(url) is None or any(c in token for c in _CRED_FORBIDDEN):
         return {}
     basic = base64.b64encode(f"oauth2:{token}".encode()).decode()
-    try:
-        start = int(os.environ.get("GIT_CONFIG_COUNT", "0"))
-    except ValueError:
-        start = 0
-    return {
-        f"GIT_CONFIG_KEY_{start}":   f"http.{base}.extraHeader",
-        f"GIT_CONFIG_VALUE_{start}": f"Authorization: Basic {basic}",
-        "GIT_CONFIG_COUNT":          str(start + 1),
-    }
+    env = _git_config_env({
+        f"http.{base_url(url)}.extraHeader": f"Authorization: Basic {basic}",
+        "http.followRedirects": "false", f"http.{url}.followRedirects": "false",
+        "http.sslVerify": "true", f"http.{url}.sslVerify": "true",
+        "credential.helper": "", "fetch.recurseSubmodules": "false",
+        # Skipping smudge still starts git-lfs with the credential-bearing env.
+        "filter.lfs.process": "", "filter.lfs.smudge": "", "filter.lfs.required": "false",
+    })
+    return {**env, "GIT_ALLOW_PROTOCOL": "https"}
+
+
+def _same_git_url(url: str, path: str | None = None) -> bool:
+    # --get-url expands insteadOf without opening a connection. Match the
+    # whole input, not merely the hostname: even same-origin rewrites can
+    # change userinfo, LFS paths or the Git config section selected.
+    args = [GIT_BIN, "-C", path] if path is not None else [GIT_BIN]
+    rc, effective, _ = _run([*args, "ls-remote", "--get-url", "--", url])
+    return rc == 0 and effective == url
 
 
 def save_credential(url: str, token: str, username: str = "oauth2") -> bool:
@@ -540,9 +592,9 @@ def save_credential(url: str, token: str, username: str = "oauth2") -> bool:
 
     Nothing from this function is printed or logged.
     """
-    if not token:
+    if not token or https_origin(url) is None:
         return False
-    clean = strip_userinfo(url)
+    clean = url
     try:
         scheme, rest = clean.split("://", 1)
     except ValueError:
@@ -574,9 +626,10 @@ def credential_known(url: str) -> bool:
     inspected in-process for the presence of the field and never returned,
     printed or logged.
     """
-    clean = strip_userinfo(url)
+    if https_origin(url) is None:
+        return False
     try:
-        scheme, rest = clean.split("://", 1)
+        scheme, rest = url.split("://", 1)
     except ValueError:
         return False
     host = rest.split("/", 1)[0]
@@ -906,7 +959,7 @@ def shallow_depth(path: str) -> int:
 
 
 def deepen_repo(path: str, token: str = "", step: int = 1,
-                max_steps: int = 200, timeout: int = 3600) -> dict:
+                max_steps: int = 200, timeout: int = 3600, *, origin: str = "") -> dict:
     """Complete a shallow repository incrementally, `step` commits at a time.
 
     Why this works when a full fetch does not: each `git fetch --deepen=<n>`
@@ -930,13 +983,21 @@ def deepen_repo(path: str, token: str = "", step: int = 1,
         res["detail"] = "already complete"
         return res
 
-    rc, url, _ = _git(path, "config", "--get", "remote.origin.url")
-    env_extra = _auth_env(url, token) if (rc == 0 and url and token) else None
+    remote = "origin"
+    env_extra = None
+    if token:
+        rc, url, _ = _git(path, "config", "--get", "remote.origin.url")
+        env_extra = _auth_env(url, token) if rc == 0 else {}
+        if (not env_extra or https_origin(url) != https_origin(origin)
+                or not _same_git_url(url, path)):
+            res["detail"] = _AUTH_REFUSED
+            return res
+        remote = url
 
     for _ in range(max_steps):
         before = shallow_depth(path)
         rc, _, err = _run([GIT_BIN, "-C", path, "fetch",
-                           f"--deepen={step}", "--quiet", "origin"],
+                           f"--deepen={step}", "--quiet", "--", remote],
                           timeout=timeout, env_extra=env_extra)
         res["steps"] += 1
         if rc != 0:
@@ -981,14 +1042,9 @@ def clone_repo_detailed(token: str, http_url: str, target_path: str,
                         shallow_depth_hint: int = 10) -> dict:
     """Clone, with a documented fallback for a repository too large to fetch.
 
-    How authentication works, before and after:
-
-      * during the clone — an `http.<base>.extraHeader` carrying HTTP Basic
-        `oauth2:<token>`, supplied through the environment of that single
-        git process (see _auth_env). Git does not copy it into the repo.
-      * afterwards — the token is handed to git's credential helper first,
-        so `git fetch` / `git pull` in the new clone authenticates from the
-        helper (`~/.git-credentials`, 0600) instead of from the URL.
+    The configured credential is supplied via process-only Git config. It is
+    never enrolled in a credential helper; later fetch/pull needs separately
+    provisioned credentials for the trusted origin.
 
     A failed or interrupted clone leaves nothing behind to scrub: whatever
     partial .git/ exists carries the clean URL, because the clean URL is the
@@ -1036,23 +1092,22 @@ def clone_repo_detailed(token: str, http_url: str, target_path: str,
 
     # The API-supplied URL itself may embed a credential — never persist it.
     safe_url = strip_userinfo(safe_url)
+    env = _auth_env(safe_url, token)
+    if token and (not env or not _same_git_url(safe_url)):
+        res["detail"] = _AUTH_REFUSED
+        return res
     os.makedirs(os.path.dirname(os.path.abspath(target_path)), exist_ok=True)
 
-    # 1) Secure the token BEFORE the clone, so the resulting repo can pull.
-    #    Done first on purpose: if it fails we still clone, but we warn.
-    stored = save_credential(safe_url, token) if token else False
-
-    # 2) Clone the clean URL. `--` is required: without it, a URL starting
+    # Clone the clean URL. `--` is required: without it, a URL starting
     #    with `-` becomes an option. clone_umask() makes git create
     #    .git/config 0600 from the first byte, closing the window between
     #    "git wrote the remote URL" and "we chmod'ed it".
     with clone_umask():
         rc, _, err = _run([GIT_BIN, "clone", "--quiet", "--", safe_url, target_path],
-                          env_extra={**_auth_env(safe_url, token),
-                                     **_LFS_SKIP_SMUDGE})
+                          env_extra={**env, **_LFS_SKIP_SMUDGE})
 
     if rc == 0:
-        _finish_clone(safe_url, token, target_path, stored)
+        _finish_clone(safe_url, target_path)
         lfs_detail = _complete_lfs(target_path, safe_url, token)
         # A server-side-empty project legitimately clones to 0 refs and is
         # NOT shallow; only .git/shallow makes it incomplete.
@@ -1087,7 +1142,7 @@ def clone_repo_detailed(token: str, http_url: str, target_path: str,
 
     if allow_shallow and is_transfer_cap(err):
         shallow_res = _clone_shallow_fallback(
-            safe_url, token, target_path, shallow_depth_hint, stored)
+            safe_url, token, target_path, shallow_depth_hint, env)
         if shallow_res is not None:
             log_error(f"clone-shallow:{target_path}",
                       f"full clone hit a transfer cap; shallow fallback used: "
@@ -1099,7 +1154,7 @@ def clone_repo_detailed(token: str, http_url: str, target_path: str,
         # The repository arrived; only checkout of LFS content failed. Keep
         # it, and give it the same credential/0600/clean-URL treatment as a
         # successful clone.
-        _finish_clone(safe_url, token, target_path, stored)
+        _finish_clone(safe_url, target_path)
         print_warn(f"Cloned, but LFS files are incomplete: {summary}")
         log_error(f"lfs:{target_path}", err or summary)
         res.update(status=S_LFS, detail=summary, lfs=summary,
@@ -1112,7 +1167,7 @@ def clone_repo_detailed(token: str, http_url: str, target_path: str,
     return res
 
 
-def _finish_clone(safe_url: str, token: str, target_path: str, stored: bool):
+def _finish_clone(safe_url: str, target_path: str):
     """Post-clone hardening shared by the normal and the shallow path."""
     _harden_repo_config(target_path)
     if remote_has_userinfo(target_path):
@@ -1120,10 +1175,6 @@ def _finish_clone(safe_url: str, token: str, target_path: str, stored: bool):
         _git(target_path, "remote", "set-url", "origin", safe_url)
         print_warn("Stripped an unexpected credential from the new remote.")
         _harden_repo_config(target_path)
-    if token and not stored and not credential_known(safe_url):
-        print_warn("Token not saved to a credential helper — 'git pull' "
-                   "inside this clone will need credentials. Fix with: "
-                   "git config --global credential.helper store")
 
 
 # ─── Git LFS ──────────────────────────────────────────────────────────
@@ -1203,7 +1254,13 @@ def _complete_lfs(target: str, url: str = "", token: str = "") -> str:
         log_error(f"lfs:{target}",
                   f"{LFS_NOT_INSTALLED} (git: 'lfs' is not a git command)")
         return LFS_NOT_INSTALLED
-    env_extra = _auth_env(url, token) if (url and token) else None
+    # LFS can contact endpoints chosen by .lfsconfig and batch responses.
+    # ponytail: use no configured PAT here until LFS has a verified per-request
+    # origin guard. Public LFS still works; private LFS reports incomplete.
+    env_extra = ({**_git_config_env({"credential.helper": ""}),
+                  "GIT_ALLOW_PROTOCOL": "https"} if token else None)
+    if token and https_origin(url) is None:
+        return _AUTH_REFUSED
     rc, _, err = _run([GIT_BIN, "-C", target, "lfs", "pull"],
                       timeout=GIT_TIMEOUT, env_extra=env_extra)
     # `lfs pull` writes under .git/lfs and may touch the index; re-tighten.
@@ -1216,7 +1273,7 @@ def _complete_lfs(target: str, url: str = "", token: str = "") -> str:
 
 
 def _clone_shallow_fallback(safe_url: str, token: str, target_path: str,
-                            depth: int, stored: bool):
+                            depth: int, env: dict):
     """`clone --depth=<n>` after a transfer cap. Returns a result or None.
 
     None means the fallback ALSO failed — the caller then reports the
@@ -1243,12 +1300,11 @@ def _clone_shallow_fallback(safe_url: str, token: str, target_path: str,
     with clone_umask():
         rc, _, err = _run([GIT_BIN, "clone", "--quiet", f"--depth={depth}",
                            "--", safe_url, target_path],
-                          env_extra={**_auth_env(safe_url, token),
-                                     **_LFS_SKIP_SMUDGE})
+                          env_extra={**env, **_LFS_SKIP_SMUDGE})
     if rc != 0:
         return None
 
-    _finish_clone(safe_url, token, target_path, stored)
+    _finish_clone(safe_url, target_path)
     lfs_detail = _complete_lfs(target_path, safe_url, token)
     n = shallow_depth(target_path)
     print_warn(f"Cloned SHALLOW ✖ — {n} of an unknown number of commits. "

@@ -20,11 +20,14 @@ import json
 import os
 import signal
 import unittest
+from unittest.mock import patch
 
-from _bootstrap import TempTreeTestCase, fake_cfg, fake_projects
+from _bootstrap import HOST, TempTreeTestCase, fake_cfg, fake_projects
 
 import clone as clonemod
 import paths
+
+BASE = f"https://{HOST}"
 
 
 class _CloneStubs(TempTreeTestCase):
@@ -208,14 +211,23 @@ class SigintHandlerTests(_CloneStubs):
 class RetryFailedTests(_CloneStubs):
     """cmd_retry_failed shared the resume path's os.path.exists('.git') test."""
 
+    def setUp(self):
+        super().setUp()
+        clonemod.reset_redirect_cache()
+        self.addCleanup(clonemod.reset_redirect_cache)
+        # The upstream lookup is unavailable; retry still handles the logged URL.
+        lookup = patch.object(clonemod.gitlab_api, "request", return_value=None)
+        lookup.start()
+        self.addCleanup(lookup.stop)
+
     def _log(self, entries):
         clonemod._save_errors(self.dest, "initech", entries)
 
     def test_a_broken_directory_is_not_cloned_over_and_stays_in_the_log(self):
         broken = self.make_broken_clone("initech/feed-ms")
         self._log([{"project": "feed-ms", "path": broken,
-                    "url": "http://git.example.net/initech/feed-ms.git"}])
-        clonemod.cmd_retry_failed(fake_cfg(), "initech", self.dest)
+                    "url": f"{BASE}/initech/feed-ms.git"}])
+        clonemod.cmd_retry_failed(fake_cfg(url=BASE), "initech", self.dest)
         self.assertEqual(self.cloned, [], "a broken tree was cloned over")
         self.assertTrue(os.path.isdir(os.path.join(broken, ".git")),
                         "the broken tree was modified")
@@ -226,16 +238,16 @@ class RetryFailedTests(_CloneStubs):
     def test_a_genuinely_missing_project_is_retried_and_clears_the_log(self):
         target = os.path.join(self.dest, "initech", "feed-ms")
         self._log([{"project": "feed-ms", "path": target,
-                    "url": "http://git.example.net/initech/feed-ms.git"}])
-        clonemod.cmd_retry_failed(fake_cfg(), "initech", self.dest)
+                    "url": f"{BASE}/initech/feed-ms.git"}])
+        clonemod.cmd_retry_failed(fake_cfg(url=BASE), "initech", self.dest)
         self.assertEqual(self.cloned, [target])
         self.assertEqual(clonemod.load_errors(self.dest, "initech"), [])
 
     def test_a_manually_fixed_project_is_recognised_and_not_recloned(self):
-        good = self.make_project_clone("initech/feed-ms")
+        good = self.make_repo("initech/feed-ms", origin=f"{BASE}/initech/feed-ms.git")
         self._log([{"project": "feed-ms", "path": good,
-                    "url": "http://git.example.net/initech/feed-ms.git"}])
-        clonemod.cmd_retry_failed(fake_cfg(), "initech", self.dest)
+                    "url": f"{BASE}/initech/feed-ms.git"}])
+        clonemod.cmd_retry_failed(fake_cfg(url=BASE), "initech", self.dest)
         self.assertEqual(self.cloned, [])
         self.assertEqual(clonemod.load_errors(self.dest, "initech"), [])
 
@@ -243,8 +255,9 @@ class RetryFailedTests(_CloneStubs):
         self.clone_result = False
         target = os.path.join(self.dest, "initech", "feed-ms")
         self._log([{"project": "feed-ms", "path": target,
-                    "url": "http://git.example.net/initech/feed-ms.git"}])
-        clonemod.cmd_retry_failed(fake_cfg(), "initech", self.dest)
+                    "url": f"{BASE}/initech/feed-ms.git"}])
+        clonemod.cmd_retry_failed(fake_cfg(url=BASE), "initech", self.dest)
+        self.assertEqual(self.cloned, [target])
         self.assertEqual(len(clonemod.load_errors(self.dest, "initech")), 1)
 
     def test_retry_uses_the_same_log_key_as_the_clone_that_wrote_it(self):
@@ -252,11 +265,13 @@ class RetryFailedTests(_CloneStubs):
         which is where the two used to diverge."""
         target = os.path.join(self.dest, "globex", "x", "core", "p")
         clonemod._save_errors(self.dest, "globex/x/core",
-                              [{"project": "p", "path": target, "url": "u"}])
+                              [{"project": "p", "path": target,
+                                "url": f"{BASE}/globex/x/core/p.git"}])
         self.assertEqual(
             len(clonemod.load_errors(self.dest, "globex/x/core")), 1)
-        clonemod.cmd_retry_failed(fake_cfg(), "globex/x/core", self.dest)
+        clonemod.cmd_retry_failed(fake_cfg(url=BASE), "globex/x/core", self.dest)
         self.assertEqual(self.cloned, [target])
+        self.assertEqual(clonemod.load_errors(self.dest, "globex/x/core"), [])
 
 
 if __name__ == "__main__":

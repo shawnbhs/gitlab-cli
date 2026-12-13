@@ -858,7 +858,7 @@ def _credential_approve(clean_url: str, cred: str) -> bool:
     for field in (scheme, host, username, password):
         if not field or _CTRL_RE.search(field) or any(c.isspace() for c in field):
             return False
-    if scheme not in ("http", "https"):
+    if G.https_origin(clean_url) is None:
         return False
     # `host[:port]` and nothing else — no path, no userinfo, no wildcard.
     if not re.match(r"^[A-Za-z0-9._-]+(?::[0-9]{1,5})?$", host):
@@ -1131,8 +1131,8 @@ def scrub(repos: list[str], save_to_store: bool = True,
                 continue
 
             # 1) Secure the token first
-            host_key = clean.split("://")[-1].split("/")[0]
-            if save_to_store and host_key not in saved_hosts:
+            host_key = G.https_origin(clean)
+            if save_to_store and host_key is not None and host_key not in saved_hosts:
                 if _credential_approve(clean, cred):
                     saved_hosts.add(host_key)
                     stats["saved"] += 1

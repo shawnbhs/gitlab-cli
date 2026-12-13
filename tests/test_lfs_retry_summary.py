@@ -18,14 +18,16 @@ import io
 import os
 import unittest
 
-from _bootstrap import TempTreeTestCase, fake_cfg, fake_projects
+from _bootstrap import TempTreeTestCase, fake_cfg
 
 import clone as clone_mod
 import git as gitmod
 import paths
 
 GROUP = "initech"
-PWN = "initech/lfs-repo"
+PROJECT_PATH = f"{GROUP}/lfs-repo"
+ORIGIN = "https://git.example.test"
+URL = f"{ORIGIN}/{PROJECT_PATH}.git"
 
 
 class FakeLfsGit:
@@ -36,6 +38,7 @@ class FakeLfsGit:
         self.pull_fails = pull_fails
         self.complete = False
         self.calls = []
+        self.pull_envs = []
 
     def __call__(self, args, cwd=None, timeout=None, env_extra=None, **_kw):
         argv = [str(a) for a in args]
@@ -47,11 +50,11 @@ class FakeLfsGit:
                 return 0, ("abc123 %s assets/model.bin"
                            % ("*" if self.complete else "-")), ""
             if "pull" in argv:
+                self.pull_envs.append(dict(env_extra or {}))
                 if self.pull_fails:
                     return 2, "", ("Error downloading object: assets/model.bin: "
                                    "Smudge error: LFS: Client error: "
-                                   "http://git.example.net/initech/lfs-repo.git"
-                                   "/gitlab-lfs/objects/abc123")
+                                   f"{URL}/gitlab-lfs/objects/abc123")
                 self.complete = True
                 return 0, "", ""
             return 0, "git-lfs/3.4.1", ""
@@ -68,7 +71,7 @@ class LfsRetrySummaryTests(TempTreeTestCase):
     MOD_STUBS = ("get_group", "get_projects", "get_subgroups",
                  "presence_index", "_lazy_known", "prune_leftovers",
                  "load_errors")
-    GIT_STUBS = ("_run", "lfs_available", "_harden_repo_config", "log_error")
+    GIT_STUBS = ("_run", "_harden_repo_config", "log_error")
 
     def setUp(self):
         super().setUp()
@@ -80,19 +83,21 @@ class LfsRetrySummaryTests(TempTreeTestCase):
         with open(os.path.join(self.target, ".gitattributes"), "w") as fh:
             fh.write("*.bin filter=lfs diff=lfs merge=lfs -text\n")
         prior = [{"project": "lfs-repo", "path": self.target,
-                  "url": "http://git.example.net/initech/lfs-repo.git",
+                  "url": URL,
                   "reason": clone_mod.REASON_LFS,
                   "code": "lfs_missing_object",
                   "detail": "LFS: Client error"}]
         clone_mod.get_group = lambda u, h, p: {"id": 1, "path": GROUP,
                                                "full_path": GROUP}
-        clone_mod.get_projects = lambda u, h, gid: fake_projects(PWN)
+        clone_mod.get_projects = lambda u, h, gid: [{
+            "id": 1, "path": "lfs-repo", "path_with_namespace": PROJECT_PATH,
+            "http_url_to_repo": URL,
+        }]
         clone_mod.get_subgroups = lambda u, h, gid: []
         clone_mod.presence_index = lambda dest, refresh=False: {}
         clone_mod._lazy_known = lambda *a, **k: None
         clone_mod.prune_leftovers = lambda *a, **k: None
         clone_mod.load_errors = lambda dest, gp: [dict(r) for r in prior]
-        gitmod.lfs_available = lambda: True
         gitmod._harden_repo_config = lambda *a, **k: None
         gitmod.log_error = lambda *a, **k: None
 
@@ -108,7 +113,7 @@ class LfsRetrySummaryTests(TempTreeTestCase):
         gitmod._run = self.fake
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            clone_mod.cmd_clone(fake_cfg(), GROUP, self.dest)
+            clone_mod.cmd_clone(fake_cfg(url=ORIGIN), GROUP, self.dest)
         return buf.getvalue()
 
     def test_previous_lfs_repo_is_retried_with_lfs_pull(self):
@@ -116,20 +121,26 @@ class LfsRetrySummaryTests(TempTreeTestCase):
         self.assertTrue(self.fake.pulls(),
                         "repo flagged LFS-missing last run was never retried")
 
+    def test_lfs_retry_does_not_pass_configured_credential(self):
+        self.run_clone(pull_fails=False)
+        self.assertTrue(self.fake.pull_envs, "no git lfs pull was issued")
+        for env in self.fake.pull_envs:
+            self.assertNotIn(fake_cfg(url=ORIGIN)["token"], str(env))
+            self.assertNotIn("extraheader", str(env).casefold())
+
     def test_repaired_repo_is_named_in_summary(self):
         out = self.run_clone(pull_fails=False)
-        self.assertIn(f"LFS repaired: {PWN}", out)
-        self.assertNotIn(f"LFS still missing: {PWN}", out)
+        self.assertIn(f"LFS repaired: {PROJECT_PATH}", out)
+        self.assertNotIn(f"LFS still missing: {PROJECT_PATH}", out)
 
     def test_still_missing_repo_is_named_with_fix_hint(self):
         out = self.run_clone(pull_fails=True)
         self.assertTrue(self.fake.pulls())
-        self.assertIn(f"LFS still missing: {PWN}", out)
-        fix = clone_mod._fix_for("lfs_missing_object")
-        if fix:
-            tail = out.split(f"LFS still missing: {PWN}", 1)[1]
-            self.assertIn(fix, tail)
-        self.assertNotIn(f"LFS repaired: {PWN}", out)
+        self.assertIn(f"LFS still missing: {PROJECT_PATH}", out)
+        tail = out.split(f"LFS still missing: {PROJECT_PATH}", 1)[1]
+        self.assertIn("Ask the project owner to run `git lfs push --all origin`, "
+                      "then run `git lfs pull` here.", tail)
+        self.assertNotIn(f"LFS repaired: {PROJECT_PATH}", out)
 
 
 if __name__ == "__main__":

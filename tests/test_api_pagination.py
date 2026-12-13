@@ -47,7 +47,9 @@ class _FakeRequests:
         self.script = list(script)
         self.calls = []
 
-    def get(self, url, headers=None, params=None, timeout=None):
+    def get(self, url, headers=None, params=None, timeout=None, *, allow_redirects):
+        if allow_redirects:
+            raise AssertionError("Pagination must not follow redirects automatically")
         self.calls.append({"url": url, "params": dict(params or {})})
         item = self.script.pop(0) if self.script else _Resp(200, [])
         if isinstance(item, BaseException):
@@ -88,7 +90,7 @@ class PaginationCompletenessTests(ApiTestCase):
         self.install([_Resp(200, _page(0), next_page="2"),
                       _Resp(200, _page(100), next_page="3"),
                       _Resp(200, _page(200, 5), next_page="")])
-        out = api.get_paginated("http://h/api/v4/projects", {}, quiet=True)
+        out = api.get_paginated("https://gitlab.example.invalid/api/v4/projects", {}, quiet=True)
         self.assertEqual(len(out), 205)
         self.assertTrue(out.complete)
         self.assertIsNone(out.error)
@@ -97,14 +99,14 @@ class PaginationCompletenessTests(ApiTestCase):
         """0 items with complete=True is how a caller tells 'nothing here'
         apart from 'the request failed' — the distinction the old code denied."""
         self.install([_Resp(200, [], next_page="")])
-        out = api.get_paginated("http://h/api/v4/projects", {}, quiet=True)
+        out = api.get_paginated("https://gitlab.example.invalid/api/v4/projects", {}, quiet=True)
         self.assertEqual(len(out), 0)
         self.assertTrue(out.complete)
 
     def test_http_error_raises_instead_of_returning_an_empty_list(self):
         self.install([_Resp(401, [])])
         with self.assertRaises(api.ApiError) as ctx:
-            api.get_paginated("http://h/api/v4/projects", {}, quiet=True)
+            api.get_paginated("https://gitlab.example.invalid/api/v4/projects", {}, quiet=True)
         self.assertEqual(ctx.exception.status, 401)
 
     def test_failure_on_a_later_page_raises_rather_than_truncating(self):
@@ -117,13 +119,13 @@ class PaginationCompletenessTests(ApiTestCase):
         self.install([_Resp(200, _page(0), next_page="2")]
                      + [_Resp(500, [])] * 3)
         with self.assertRaises(api.ApiError):
-            api.get_paginated("http://h/api/v4/projects", {}, quiet=True,
+            api.get_paginated("https://gitlab.example.invalid/api/v4/projects", {}, quiet=True,
                               max_pages=200)
 
     def test_non_strict_returns_a_flagged_partial_result(self):
         # 403 is not retryable, so one scripted failure is enough.
         self.install([_Resp(200, _page(0), next_page="2"), _Resp(403, [])])
-        out = api.get_paginated("http://h/api/v4/projects", {}, quiet=True,
+        out = api.get_paginated("https://gitlab.example.invalid/api/v4/projects", {}, quiet=True,
                                 strict=False)
         self.assertEqual(len(out), 100)
         self.assertFalse(out.complete)
@@ -134,7 +136,7 @@ class PaginationCompletenessTests(ApiTestCase):
     def test_partial_result_is_still_a_real_list(self):
         """Every caller does len()/sorted()/iteration on this value."""
         self.install([_Resp(200, _page(0, 3), next_page="2"), _Resp(500, [])])
-        out = api.get_paginated("http://h/x", {}, quiet=True, strict=False)
+        out = api.get_paginated("https://gitlab.example.invalid/x", {}, quiet=True, strict=False)
         self.assertIsInstance(out, list)
         self.assertEqual(len(out), 3)
         self.assertEqual(out[0]["id"], 0)
@@ -145,25 +147,25 @@ class PaginationCompletenessTests(ApiTestCase):
                       api.requests.ConnectionError("down"),
                       api.requests.ConnectionError("down")])
         with self.assertRaises(api.ApiError) as ctx:
-            api.get_paginated("http://h/x", {}, quiet=True)
+            api.get_paginated("https://gitlab.example.invalid/x", {}, quiet=True)
         self.assertEqual(ctx.exception.status, 0)
 
     def test_unparseable_body_raises(self):
         self.install([_Resp(200, bad_json=True)])
         with self.assertRaises(api.ApiError):
-            api.get_paginated("http://h/x", {}, quiet=True)
+            api.get_paginated("https://gitlab.example.invalid/x", {}, quiet=True)
 
     def test_a_json_object_where_a_list_was_expected_raises(self):
         """GitLab returns {"message": ...} on some error paths; iterating that
         silently yields key strings instead of projects."""
         self.install([_Resp(200, {"message": "403 Forbidden"})])
         with self.assertRaises(api.ApiError):
-            api.get_paginated("http://h/x", {}, quiet=True)
+            api.get_paginated("https://gitlab.example.invalid/x", {}, quiet=True)
 
     def test_unfollowable_cursor_raises_rather_than_claiming_completeness(self):
         self.install([_Resp(200, _page(0), next_page="eyJpZCI6MX0=")])
         with self.assertRaises(api.ApiError) as ctx:
-            api.get_paginated("http://h/x", {}, quiet=True)
+            api.get_paginated("https://gitlab.example.invalid/x", {}, quiet=True)
         self.assertIn("X-Next-Page", str(ctx.exception))
 
     def test_max_pages_ceiling_is_reported_not_silently_truncated(self):
@@ -171,24 +173,24 @@ class PaginationCompletenessTests(ApiTestCase):
                   for i in range(5)]
         self.install(script)
         with self.assertRaises(api.ApiError) as ctx:
-            api.get_paginated("http://h/x", {}, quiet=True, max_pages=2)
+            api.get_paginated("https://gitlab.example.invalid/x", {}, quiet=True, max_pages=2)
         self.assertIn("truncated", str(ctx.exception))
         self.install([_Resp(200, _page(0), next_page="2"),
                       _Resp(200, _page(100), next_page="3")])
-        out = api.get_paginated("http://h/x", {}, quiet=True, max_pages=2,
+        out = api.get_paginated("https://gitlab.example.invalid/x", {}, quiet=True, max_pages=2,
                                 strict=False)
         self.assertEqual(len(out), 200)
         self.assertFalse(out.complete)
 
     def test_a_transient_status_is_retried_and_then_succeeds(self):
         self.install([_Resp(503, []), _Resp(200, _page(0, 4), next_page="")])
-        out = api.get_paginated("http://h/x", {}, quiet=True)
+        out = api.get_paginated("https://gitlab.example.invalid/x", {}, quiet=True)
         self.assertEqual(len(out), 4)
         self.assertTrue(out.complete)
 
     def test_a_short_page_ends_the_walk_without_an_error(self):
         self.install([_Resp(200, _page(0, 7), next_page="")])
-        out = api.get_paginated("http://h/x", {}, quiet=True,
+        out = api.get_paginated("https://gitlab.example.invalid/x", {}, quiet=True,
                                 params={"per_page": 50})
         self.assertEqual(len(out), 7)
         self.assertTrue(out.complete)
@@ -201,21 +203,21 @@ class QuietSubtreeLossTests(ApiTestCase):
     def test_get_subgroups_raises_instead_of_reporting_no_subgroups(self):
         self.install([_Resp(401, [])])
         with self.assertRaises(api.ApiError):
-            api.get_subgroups("http://h", {}, 35)
+            api.get_subgroups("https://gitlab.example.invalid", {}, 35)
 
     def test_get_projects_raises_instead_of_reporting_an_empty_group(self):
         self.install([_Resp(500, [])] * 3)
         with self.assertRaises(api.ApiError):
-            api.get_projects("http://h", {}, 35)
+            api.get_projects("https://gitlab.example.invalid", {}, 35)
 
     def test_recursive_project_fetch_raises(self):
         self.install([_Resp(404, [])])
         with self.assertRaises(api.ApiError):
-            api.get_group_projects_recursive("http://h", {}, 35)
+            api.get_group_projects_recursive("https://gitlab.example.invalid", {}, 35)
 
     def test_a_genuinely_empty_group_still_returns_an_empty_list(self):
         self.install([_Resp(200, [], next_page="")])
-        self.assertEqual(list(api.get_projects("http://h", {}, 35)), [])
+        self.assertEqual(list(api.get_projects("https://gitlab.example.invalid", {}, 35)), [])
 
 
 class QueryParameterEncodingTests(ApiTestCase):
@@ -239,25 +241,25 @@ class QueryParameterEncodingTests(ApiTestCase):
         projects from both halves of the coverage fraction. It is now
         tri-state and only sent when the caller asks for one side of it.
         """
-        p = self._params_of(api.get_projects, "http://h", {}, 35)
+        p = self._params_of(api.get_projects, "https://gitlab.example.invalid", {}, 35)
         self.assertNotIn("archived", p)
         self.assertEqual(p["with_shared"], "false")
         self.assertIsInstance(p["with_shared"], str)
         self.assertNotIsInstance(p["with_shared"], bool)
 
     def test_get_projects_sends_archived_as_a_lowercase_string_when_asked(self):
-        p = self._params_of(api.get_projects, "http://h", {}, 35, None, False)
+        p = self._params_of(api.get_projects, "https://gitlab.example.invalid", {}, 35, None, False)
         self.assertEqual(p["archived"], "false")
         self.assertIsInstance(p["archived"], str)
         self.assertNotIsInstance(p["archived"], bool)
 
     def test_recursive_fetch_asks_for_subgroups_as_a_lowercase_string(self):
-        p = self._params_of(api.get_group_projects_recursive, "http://h", {}, 35)
+        p = self._params_of(api.get_group_projects_recursive, "https://gitlab.example.invalid", {}, 35)
         self.assertEqual(p["include_subgroups"], "true")
         self.assertIsInstance(p["include_subgroups"], str)
 
     def test_top_level_group_listing_uses_string_flags(self):
-        p = self._params_of(api.get_top_level_groups, "http://h", {})
+        p = self._params_of(api.get_top_level_groups, "https://gitlab.example.invalid", {})
         for key, value in p.items():
             if key in ("page", "per_page", "min_access_level"):
                 continue

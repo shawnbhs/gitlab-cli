@@ -1,9 +1,7 @@
 # `gitlab-cli report`: the manual CLI
 
-This CLI gives you, by hand from bash, everything the
-[MCP server](MCP.md) can do. It uses the same modules, the same previews and
-the same refusals. The MCP server and this CLI are two front doors onto
-`gitlab_mcp.reporting` and `gitlab_mcp.actions`.
+This CLI shares reporting and action code with the [MCP server](MCP.md).
+Run the commands below directly from your shell.
 
 Run it as `gitlab-cli report <command>`:
 
@@ -22,9 +20,9 @@ write the same thing out by absolute path:
 `python -m gitlab_mcp.cli <command>`, run from the checkout, is the same
 program. Its usage line calls it `gitlab-report`.
 
-The command and flag lists below come from walking the parser that
-`gitlab_mcp.cli.build_parser()` returns. That walk was done on 2026-10-11 at
-05:50:59 and again at 06:02:26 (UTC-06:00).
+Use the instance's final `https://` URL. Authenticated API requests refuse
+HTTP and do not follow redirects. To update an existing HTTP instance, see
+[HTTPS and existing instances](../README.md#https-and-existing-instances).
 
 ## The rule that matters
 
@@ -69,8 +67,8 @@ declining is a decision, not a failure.
 The CLI has no confirmation token. Your `y` at the prompt is the
 confirmation. `GITLAB_MCP_CONFIRM_MODE` affects only the MCP server.
 `GITLAB_MCP_READ_ONLY` is enforced in the shared HTTP layer, which serves
-both front ends. With it set, any `POST`, `PUT` or `DELETE` the CLI attempts
-fails with a read-only error.
+both front ends. With it set, any `POST`, `PUT`, `PATCH` or `DELETE` the CLI
+attempts fails with a read-only error.
 
 ## Common flags
 
@@ -156,11 +154,34 @@ Each write command previews, asks, and then acts.
 | `mr-merge PROJECT IID [--squash\|--no-squash] [--remove-source-branch]` | Merges the MR, pinned to the previewed sha. |
 | `issue-comment PROJECT IID [BODY] [--body-file FILE] [--allow-quick-actions]` | Posts a comment on an issue. |
 | `create-branch PROJECT BRANCH REF` | Creates a branch from an existing ref. |
+| `protect-branch PROJECT BRANCH --push {developer,maintainer} --merge {developer,maintainer}` | Sets protection for one exact branch, with force push disabled. |
+| `set-member PROJECT USER_ID --role {guest,reporter,developer,maintainer}` | Adds or updates one direct project membership by numeric user ID. |
 | `create-group NAME [--path P] [--parent GROUP] [--visibility private\|internal\|public]` | Creates a top-level group, or a subgroup of `GROUP` (its full path) with `--parent`. |
 | `create-project NAME [--namespace GROUP] [--path P] [--visibility private\|internal\|public] [--description T] [--readme]` | Creates a project (repository) in `GROUP` (a group/subgroup full path). Without `--namespace` it goes into your own namespace. |
 
 `--squash` and `--no-squash` form a tri-state. If you pass neither, the
 project's own default applies.
+
+**Branch protection and direct membership.** Both commands print a preview
+and ask `Proceed? [y/N]`. `--yes` skips the prompt, not the preview or its
+safety checks. The CLI rechecks the target and state against the preview.
+If the requested settings already match, it makes no change. After a write,
+it verifies the result with a fresh read. If verification fails, inspect
+GitLab before retrying: the write may already have taken effect.
+
+```bash
+gitlab-cli report protect-branch example-group/project-a main --push maintainer --merge developer
+gitlab-cli report set-member example-group/project-a 42 --role reporter
+```
+
+* `protect-branch` requires an existing branch and disables force pushes.
+  It refuses overlapping wildcard rules, inherited rules, and complex grants
+  instead of replacing them. Existing rules are updated in place. If GitLab
+  rejects a role change, there is no delete-and-recreate fallback.
+* `set-member` changes only direct project membership for a positive numeric
+  user ID. An update preserves the existing expiry and does not change
+  inherited or shared access. A grant awaiting GitLab approval is not a
+  verified active membership.
 
 **Creating groups and projects.** `--visibility` defaults to `private`.
 `--path` defaults to one derived from `NAME` (`My Team` becomes `my-team`).
@@ -267,3 +288,4 @@ gitlab-cli report progress example-group/project-a --since 30d --format md --out
 * **`sync` and `clone-missing` do not reimplement git.** They reuse
   gitlab-cli's own `pull` and `clone` code. Their stdout is captured and
   returned as `output`. Both act only inside the instance's `master_dir`.
+  A clone can be present with [LFS files still missing](../README.md#git-lfs-files).

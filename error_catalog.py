@@ -83,8 +83,8 @@ CATALOG: tuple = (
        r"git: 'lfs' is not a git command|git-lfs\S*:\s*(?:\d+:\s*)?(?:git-lfs:\s*)?"
        r"(?:command )?not found|'git-lfs' was not found|cannot run git-lfs"),
     _e("lfs_auth", "LFS", "LFS download was not authorised",
-       "The LFS server rejected the credentials when the large files were requested.",
-       "Give the token read_repository scope (Instances → New token), then run `git lfs pull`.",
+       "The LFS server did not authorize access to the large files.",
+       "Configure separately provisioned credentials for the trusted LFS endpoint, then run `git lfs pull`.",
        r"(?:LFS|batch response):\s*Authori[sz]ation error"
        r"|(?:LFS|batch response)\b.*?(?:" + _http("40[13]", "Unauthorized|Forbidden") + ")"),
     _e("lfs_missing_object", "LFS", "LFS files missing on the server",

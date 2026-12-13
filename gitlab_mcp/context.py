@@ -31,7 +31,7 @@ import os
 import re
 from contextlib import redirect_stderr, redirect_stdout
 from typing import Any, Callable, Iterable
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import requests
 
@@ -182,9 +182,11 @@ class GitLabError(Exception):
     """
 
     def __init__(self, message: str, status: int | None = None,
-                 url: str = "", secrets: Iterable[str] = ()) -> None:
+                 url: str = "", secrets: Iterable[str] = (), *,
+                 message_limit: int | None = None) -> None:
         self.status = status
-        self.message = redact(message or "", secrets)
+        # Shortening first would hide credentials from the redactor.
+        self.message = redact(message or "", secrets)[:message_limit]
         self.url = redact(url or "", secrets)
         super().__init__(self.message)
 
@@ -199,7 +201,7 @@ class GitLabError(Exception):
 
 
 class GitLabTransportError(GitLabError):
-    """Timeout, DNS failure, refused connection — no HTTP status exists."""
+    """Local URL policy, timeout, DNS or connection failure; no HTTP status."""
 
 
 class GitLabAuthError(GitLabError):
@@ -278,6 +280,16 @@ def _find_instance(name: str) -> dict:
     raise ValueError(f"unknown GitLab instance {name!r}; configured: {known}")
 
 
+def _require_https(url: str) -> None:
+    """Refuse insecure or hostless URLs without echoing the URL."""
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        raise GitLabTransportError("GitLab API requires a valid HTTPS URL") from None
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise GitLabTransportError("GitLab API requires an HTTPS URL with a host")
+
+
 # ─── The context ──────────────────────────────────────────────────────────────
 
 class GitLabContext:
@@ -302,6 +314,8 @@ class GitLabContext:
         else:
             cfg = gl_instances.build_cfg(_find_instance(str(instance)))
 
+        self.url: str = str(cfg.get("url") or "").rstrip("/")
+        _require_https(self.url)
         self.__token: str = str(cfg.get("token") or "")
         # The cfg minus the credential. Kept separately so cfg_public() cannot
         # leak a token by forgetting a key, and so the full cfg is assembled
@@ -310,7 +324,6 @@ class GitLabContext:
                                    if k not in ("token", "headers")}
 
         self.name: str = str(cfg.get("name") or "")
-        self.url: str = str(cfg.get("url") or "").rstrip("/")
         # Absolute: paths.anchor resolves a relative master_dir against the
         # gitlab-cli install dir, never the cwd, so a sync or clone always acts
         # on the tree the CLI manages rather than wherever the server started.
@@ -414,6 +427,7 @@ class GitLabContext:
                  json: Any = None) -> requests.Response:
         """One HTTP call. Transport failures become ``GitLabTransportError``."""
         url = self._api_url(path)
+        _require_https(url)
         try:
             res = self.__session.request(
                 method, url, params=params, json=json,
@@ -462,10 +476,10 @@ class GitLabContext:
                     detail = str(body)
             elif body:
                 detail = str(body)
-        detail = detail[:_MAX_ERROR_CHARS] or f"HTTP {res.status_code}"
         cls = _STATUS_ERRORS.get(res.status_code, GitLabHTTPError)
-        return cls(detail, status=res.status_code, url=path,
-                   secrets=(self.__token,))
+        return cls(detail or f"HTTP {res.status_code}", status=res.status_code,
+                   url=path, secrets=(self.__token,),
+                   message_limit=_MAX_ERROR_CHARS)
 
     def get(self, path: str, params: dict | None = None, **kw: Any) -> Any:
         """GET ``path`` under ``/api/v4`` and return the parsed JSON."""

@@ -46,7 +46,9 @@ class _FakeRequests:
         self.script = list(script)
         self.calls = []
 
-    def get(self, url, headers=None, params=None, timeout=None):
+    def get(self, url, headers=None, params=None, timeout=None, *, allow_redirects):
+        if allow_redirects:
+            raise AssertionError("HTTP client must not follow redirects automatically")
         self.calls.append({"url": url, "params": dict(params or {})})
         item = self.script.pop(0) if self.script else _Resp(200, [])
         if isinstance(item, BaseException):
@@ -60,7 +62,7 @@ class _NoSleep:
         return None
 
 
-CFG = {"url": "http://git.example.net", "headers": {"PRIVATE-TOKEN": "x"}}
+CFG = {"url": "https://git.example.net", "headers": {"PRIVATE-TOKEN": "x"}}
 
 
 def _users(start, count):

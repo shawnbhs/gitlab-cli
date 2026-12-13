@@ -55,6 +55,8 @@ __all__ = [
     "preview_mr_merge", "do_mr_merge",
     "preview_issue_comment", "do_issue_comment",
     "preview_create_branch", "do_create_branch",
+    "preview_protect_branch", "do_protect_branch",
+    "preview_set_member", "do_set_member",
 ]
 
 # A note body longer than this is a copy-paste accident, not a review.
@@ -1105,6 +1107,38 @@ def do_create_branch(ctx: Any, project: str | int, branch: str,
         "commit": ((res or {}).get("commit") or {}).get("id"),
         "web_url": (res or {}).get("web_url"),
     }
+
+
+# ─── CLI-only governance actions ─────────────────────────────────────────────
+
+def preview_protect_branch(ctx: Any, project: str | int, branch: str,
+                           push: str, merge: str) -> dict:
+    from .branch_policy import preview_protect_branch as preview
+
+    return preview(ctx, project=project, branch=branch, push=push, merge=merge)
+
+
+def do_protect_branch(ctx: Any, project: str | int, branch: str, push: str,
+                      merge: str, expected: dict | None = None) -> dict:
+    from .branch_policy import do_protect_branch as execute
+
+    return execute(ctx, project=project, branch=branch, push=push, merge=merge,
+                   expected=expected)
+
+
+def preview_set_member(ctx: Any, project: str | int, user_id: int,
+                       role: str) -> dict:
+    from .direct_member import preview_set_member as preview
+
+    return preview(ctx, project=project, user_id=user_id, role=role)
+
+
+def do_set_member(ctx: Any, project: str | int, user_id: int, role: str,
+                  expected: dict | None = None) -> dict:
+    from .direct_member import do_set_member as execute
+
+    return execute(ctx, project=project, user_id=user_id, role=role,
+                   expected=expected)
 
 
 # ─── create_group / create_project ────────────────────────────────────────────

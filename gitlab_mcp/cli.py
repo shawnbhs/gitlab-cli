@@ -15,12 +15,12 @@ Design notes that are easy to get wrong later:
   unit-testable — while its siblings are written, and so tests can patch the
   real attributes rather than a copy captured at import time.
 * **``--yes`` skips the question, never the disclosure.** The preview is
-  printed either way. The one case ``--yes`` cannot skip is merging into a
-  protected/production branch: that always asks, and it asks for the target
-  branch name to be typed out, because "y" is a reflex and a branch name is a
-  decision.
-* A preview with ``ok=false`` is never offered for confirmation at all. Its
-  reasons are printed and the process exits 1.
+  printed either way, including for branch protection and member changes.
+  Public creates still ask. Merges into protected/production branches always
+  require typing the target branch name.
+* A preview must explicitly report ``ok=True`` to reach confirmation. The
+  governance commands also require a snapshot. The preview is flushed before
+  a confirmation prompt or an unattended write.
 * Table output measures *display* width (``unicodedata.east_asian_width``), so
   a CJK title does not shear the column it sits in. Markdown output escapes
   ``|`` so a commit message cannot break out of its cell.
@@ -161,6 +161,12 @@ def terminal_safe(text: Any) -> str:
 def terminal_safe_line(text: Any) -> str:
     """Like :func:`terminal_safe`, with newline and tab folded to spaces."""
     return terminal_safe(text).replace("\n", " ").replace("\t", " ")
+
+
+def _is_visible_target(value: Any) -> bool:
+    """A target that can be shown verbatim without exposing a secret."""
+    return (isinstance(value, str) and bool(value) and value.isprintable()
+            and not any(char.isspace() for char in value) and redact(value) == value)
 
 
 def _json_dumps(value: Any) -> str:
@@ -437,7 +443,7 @@ def _print_reasons(preview: dict, stream: Any = None) -> None:
     stream = stream or sys.stderr
     print(paint("refused — this will not run:", BOLD + RED, stream),
           file=stream)
-    for reason in preview.get("reasons") or ["the preview reported ok=false"]:
+    for reason in preview.get("reasons") or ["the preview did not report ok=true"]:
         print(f"  - {terminal_safe_line(reason)}", file=stream)
 
 
@@ -445,26 +451,18 @@ def confirm_write(command: str, preview: dict, assume_yes: bool,
                   stream: Any = None) -> bool:
     """Ask the human whether to proceed. ``False`` means do nothing.
 
-    ``--yes`` (``assume_yes``) skips the question for every action except a
-    merge into a protected branch, which always asks and requires the target
-    branch name to be typed exactly. That exception is the whole point of the
-    flag's existence being safe: the cheap confirmations can be scripted, the
-    irreversible one cannot.
+    ``--yes`` (``assume_yes``) skips the question except for public creates
+    and protected-branch merges. The latter require the exact branch name.
     """
     stream = stream or sys.stdout
     if command.startswith("create-") and preview.get("danger"):
         assume_yes = False          # a public create is always asked
     if command == "mr-merge" and preview.get("danger"):
-        target = str(preview.get("target_branch") or "").strip()
-        if not target:
-            print("error: the preview reports no target branch to confirm",
-                  file=sys.stderr)
-            return False
-        shown = terminal_safe_line(target)
-        print(paint(f"This merges into '{shown}'. --yes does not apply here.",
-                    BOLD, stream), file=stream)
-        answer = _ask(f"Type the target branch name ('{shown}') to confirm: ")
-        if (answer or "").strip() != target:
+        target = preview["target_branch"]  # run_write required an exact visible value
+        print(paint(f"This merges into '{target}'. --yes does not apply here.",
+                    BOLD, stream), file=stream, flush=True)
+        answer = _ask(f"Type the target branch name ('{target}') to confirm: ")
+        if answer != target:
             print("branch name did not match — nothing was changed",
                   file=stream)
             return False
@@ -659,6 +657,8 @@ def _quick_actions(args: argparse.Namespace) -> dict:
 #: just saw, so a change made after they looked is rejected.
 _PINNED_FROM_PREVIEW: dict[str, Callable[[dict], dict]] = {
     "mr-merge": lambda p: {"sha": p.get("sha")},
+    "protect-branch": lambda p: {"expected": p["expected"]},
+    "set-member": lambda p: {"expected": p["expected"]},
     "mr-approve": lambda p: {"sha": p.get("sha")},
     "mr-create": lambda p: ({"description_sha256": p["description_sha256"]}
                             if p.get("description_sha256") else {}),
@@ -707,6 +707,12 @@ WRITE_SPECS: dict[str, tuple[str, Callable[[argparse.Namespace], dict]]] = {
     "create-branch": ("create_branch",
                       lambda a: {"project": a.project, "branch": a.branch,
                                  "ref": a.ref}),
+    "protect-branch": ("protect_branch",
+                       lambda a: {"project": a.project, "branch": a.branch,
+                                  "push": a.push, "merge": a.merge}),
+    "set-member": ("set_member",
+                   lambda a: {"project": a.project, "user_id": a.user_id,
+                              "role": a.role}),
     "create-group": ("create_group",
                      lambda a: {"name": a.name, "path": a.path,
                                 "parent": a.parent,
@@ -719,6 +725,12 @@ WRITE_SPECS: dict[str, tuple[str, Callable[[argparse.Namespace], dict]]] = {
 }
 
 
+_GOVERNANCE_TARGET_FIELDS = {
+    "protect-branch": ("project_path", "branch"),
+    "set-member": ("project", "username"),
+}
+
+
 def run_write(command: str, args: argparse.Namespace) -> int:
     """preview → print → ask → do. The only path to a mutation."""
     name, build_kwargs = WRITE_SPECS[command]
@@ -727,17 +739,35 @@ def run_write(command: str, args: argparse.Namespace) -> int:
     ctx = make_context(args.instance)
 
     preview = getattr(actions, f"preview_{name}")(ctx, **kwargs)
-    shown = scrub_data(preview)
+    if not isinstance(preview, dict):
+        raise ValueError("write preview must be an object")
+    approved = preview.get("ok") is True
+    visible_target = {}
+    if approved:
+        if command == "mr-merge" and not _is_visible_target(preview.get("target_branch")):
+            raise ValueError("preview has no target branch that can be displayed exactly")
+        fields = _GOVERNANCE_TARGET_FIELDS.get(command)
+        if fields:
+            snapshot = preview.get("expected")
+            if not isinstance(snapshot, dict) or not snapshot:
+                raise ValueError("governance preview did not supply a snapshot")
+            visible_target = {field: snapshot.get(field) for field in fields}
+            if not all(_is_visible_target(value) for value in visible_target.values()):
+                raise ValueError("governance preview has no target that can be displayed exactly")
+    # Only disclose allowlisted identities, not the snapshot's raw records.
+    shown = scrub_data({k: v for k, v in preview.items() if k != "expected"}
+                       | visible_target)
     fmt = _resolve_format(args)
     if fmt == "json":
         print(render(shown, "json"))
     else:
         _print_preview(shown)
 
-    if not preview.get("ok", True):
+    if not approved:
         _print_reasons(shown)
         return 1
 
+    sys.stdout.flush()  # --yes must not write before buffered output is delivered.
     if not confirm_write(command, preview, bool(args.yes)):
         print("cancelled — nothing was changed")
         return 0
@@ -893,8 +923,8 @@ _EPILOG = f"""examples:
   {PROG} create-project api --namespace group-a/team-a --readme
 
 every command that changes something prints a preview first and asks
-Proceed? [y/N]. --yes skips the question, except a merge into a
-protected branch, which always asks for the branch name.
+Proceed? [y/N]. --yes skips the question, not the preview. Public creates
+still ask; protected-branch merges require typing the branch name.
 """
 
 
@@ -926,19 +956,18 @@ def _common_parser(suppress: bool) -> argparse.ArgumentParser:
                         help="write the output to FILE instead of stdout")
     common.add_argument("--yes", action="store_true",
                         default=argparse.SUPPRESS if suppress else False,
-                        help="skip Proceed? for writes (never for a "
-                             "protected-branch merge)")
+                        help="skip Proceed?, not the preview (never for "
+                             "public creates or protected-branch merges)")
     return common
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """The whole command surface. One subparser per MCP tool."""
+    """The whole command surface, including CLI-only commands."""
     common = _common_parser(suppress=True)
     parser = argparse.ArgumentParser(
         prog=PROG, parents=[_common_parser(suppress=False)], epilog=_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Report on and act against GitLab from the shell — the "
-                    "same operations the gitlab MCP server exposes.")
+        description="Report on and act against GitLab from the shell.")
     subs = parser.add_subparsers(dest="command", metavar="<command>")
 
     def add(name: str, help_text: str) -> argparse.ArgumentParser:
@@ -1119,6 +1148,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("project")
     p.add_argument("branch")
     p.add_argument("ref")
+
+    p = add("protect-branch", "[write] set exact branch protection; "
+            "force pushes are disabled")
+    p.add_argument("project", metavar="PROJECT", help="project path or numeric ID")
+    p.add_argument("branch", metavar="BRANCH", help="exact branch name")
+    branch_roles = ("developer", "maintainer")
+    p.add_argument("--push", choices=branch_roles, required=True)
+    p.add_argument("--merge", choices=branch_roles, required=True)
+
+    p = add("set-member", "[write] set a user's direct project membership role")
+    p.add_argument("project", metavar="PROJECT", help="project path or numeric ID")
+    p.add_argument("user_id", type=int, metavar="USER_ID", help="numeric GitLab user ID")
+    p.add_argument("--role", choices=("guest", "reporter", "developer", "maintainer"),
+                   required=True)
 
     vis = dict(choices=("private", "internal", "public"), default="private")
     p = add("create-group", "[write] create a group, or a subgroup with --parent")

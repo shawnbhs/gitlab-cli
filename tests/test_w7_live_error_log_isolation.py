@@ -20,6 +20,7 @@
 #
 # Offline. Touches nothing outside a temp dir. Never writes the real log.
 
+import ast
 import os
 import sys
 import unittest
@@ -109,6 +110,7 @@ class NonHarnessModulesAreCoveredTests(unittest.TestCase):
     running them standalone would write to the live log again."""
 
     HERE = os.path.dirname(os.path.abspath(__file__))
+    GUARDS = {"_bootstrap", "_error_log_guard", "_home_guard"}
 
     def test_every_test_module_reaches_the_guard(self):
         offenders = []
@@ -116,17 +118,19 @@ class NonHarnessModulesAreCoveredTests(unittest.TestCase):
             if not name.startswith("test_") or not name.endswith(".py"):
                 continue
             with open(os.path.join(self.HERE, name), encoding="utf-8") as fh:
-                src = fh.read()
-            # _home_guard (gitlab_mcp tests) repoints errors.ERROR_FILE too,
-            # along with every other ~-derived path constant.
-            if ("_bootstrap" in src or "_error_log_guard" in src
-                    or "_home_guard" in src):
+                tree = ast.parse(fh.read(), filename=name)
+            # Require a top-level import, not a comment naming a guard.
+            imports = {alias.name.rsplit(".", 1)[-1] for node in tree.body
+                       if isinstance(node, (ast.Import, ast.ImportFrom))
+                       for alias in node.names}
+            imports.update(node.module.rsplit(".", 1)[-1] for node in tree.body
+                           if isinstance(node, ast.ImportFrom) and node.module)
+            if imports & self.GUARDS:
                 continue
             offenders.append(name)
         self.assertEqual(
             offenders, [],
-            "these modules import neither _bootstrap nor _error_log_guard, so "
-            "run standalone they would append to the user's live error log: "
+            "these modules do not import an isolation guard for standalone runs: "
             f"{offenders}")
 
     def test_the_suite_entry_point_installs_the_guard(self):

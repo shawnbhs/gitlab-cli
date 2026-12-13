@@ -11,6 +11,7 @@
 import os
 import json
 import stat
+from urllib.parse import urlsplit
 
 import caps
 import credentials as creds
@@ -43,6 +44,10 @@ class InstancesFileError(RuntimeError):
 
     str(exc) is a finished one-line explanation ("Title — cause → fix").
     """
+
+
+class InstanceURLError(ValueError):
+    """The GitLab URL cannot be used for authenticated requests."""
 
 
 def _empty() -> dict:
@@ -360,6 +365,12 @@ def _base_of(inst: dict) -> str:
                                 inst.get("folder") or "")
 
 
+def _instance_location(inst: dict) -> tuple[str, str, str]:
+    base_dir = _paths.anchor(_base_of(inst))
+    folder = (inst.get("folder") or "").strip()
+    return base_dir, folder, os.path.join(base_dir, folder) if folder else base_dir
+
+
 def build_cfg(inst: dict, allow_generic: bool = False) -> dict:
     """
     Raw instance → a config the rest of the modules can use.
@@ -369,15 +380,13 @@ def build_cfg(inst: dict, allow_generic: bool = False) -> dict:
     If it is set, each GitLab gets its own subfolder, which avoids
     collisions when two GitLabs have groups with the same name.
     """
-    token       = creds.resolve_token(inst, allow_generic=allow_generic)
-    base_dir    = _paths.anchor(_base_of(inst))
-    folder      = (inst.get("folder") or "").strip()
-    inst_folder = os.path.join(base_dir, folder) if folder else base_dir
-
+    url = _require_https_url(inst.get("url"))
+    token = creds.resolve_token(inst, allow_generic=allow_generic)
+    base_dir, folder, inst_folder = _instance_location(inst)
     cfg = {
         "token":       token,
         "token_env":   inst.get("token_env") or creds.env_var_name(inst["name"]),
-        "url":         inst["url"].rstrip("/"),
+        "url":         url,
         "master_dir":  inst_folder,
         "base_dir":    base_dir,
         "folder":      folder,
@@ -432,13 +441,40 @@ def _ask(label: str, default: str = "") -> str:
 
 def _normalize_url(url: str) -> str:
     url = url.strip().rstrip("/")
-    if not url:
-        return ""
-    if not url.startswith(("http://", "https://")):
-        # Internal host (no dot, or .internal) → http, everything else → https
-        url = ("http://" if "." not in url.split("/")[0].split(":")[0]
-               or url.endswith(".internal") else "https://") + url
-    return url
+    return f"https://{url}" if url and "://" not in url else url
+
+
+def _require_https_url(url: str | None) -> str:
+    if isinstance(url, str):
+        url = url.strip().rstrip("/")
+        if url and not any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch in "\\?#"
+                           for ch in url):
+            try:
+                parts = urlsplit(url)
+                port = parts.port
+                if (parts.scheme == "https" and parts.hostname and parts.username is None
+                        and not parts.netloc.endswith(":") and port != 0):
+                    return url
+            except ValueError:
+                pass  # Malformed host/port gets the same guidance, without echoing the URL.
+    raise InstanceURLError("GitLab requires a valid HTTPS URL without credentials, a query, "
+                           "or a fragment. Update the URL in instances.json or use Change URL.")
+
+
+def _display_url(url: str) -> str:
+    """Hide rejected stored URLs without echoing their contents."""
+    try:
+        return _require_https_url(url)
+    except InstanceURLError:
+        return "URL hidden; use Change URL"
+
+
+def _checked_url(url: str | None) -> str | None:
+    try:
+        return _require_https_url(url)
+    except InstanceURLError as exc:
+        print_warn(str(exc))
+        return None
 
 
 def _slug(name: str) -> str:
@@ -540,6 +576,9 @@ def add_instance(data: dict = None, quiet_header: bool = False) -> str | None:
         url = _normalize_url(_ask("GitLab URL (example: https://gitlab.com)"))
         if not url:
             print_warn("The URL was empty.")
+            return None
+        url = _checked_url(url)
+        if not url:
             return None
 
         # 2) Name
@@ -685,8 +724,8 @@ def pick_instance(force_menu: bool = True) -> dict | None:
             for i, inst in enumerate(instances, 1):
                 is_active = inst["name"] == active
                 mark      = f"{GREEN}●{RESET}" if is_active else f"{DIM}○{RESET}"
-                url_short = inst["url"].split("//")[-1]
-                folder    = build_cfg(inst)["master_dir"]
+                url_short = _display_url(inst["url"]).split("://", 1)[-1]
+                folder    = _instance_location(inst)[2]
                 tok       = creds.resolve_token(inst)
                 tok_mark  = (f"{DIM}token ✓{RESET}" if tok
                              else f"{RED}token ✖{RESET}")
@@ -743,6 +782,8 @@ def pick_instance(force_menu: bool = True) -> dict | None:
             idx = int(key) - 1
             if 0 <= idx < len(instances):
                 sel = instances[idx]
+                if not _checked_url(sel["url"]):
+                    continue
                 if not creds.resolve_token(sel):
                     print(f"\n  {RED}No token is set for '{sel['name']}'.{RESET}")
                     if _relogin(data, idx) is False:
@@ -759,6 +800,8 @@ def pick_instance(force_menu: bool = True) -> dict | None:
         # Search by name — case-insensitively, like every other key here.
         m = [i for i in instances if key and key in menu_key(i["name"])]
         if len(m) == 1:
+            if not _checked_url(m[0]["url"]):
+                continue
             data["active"] = m[0]["name"]
             if not _try_save(data):
                 continue
@@ -793,8 +836,11 @@ def _relogin(data: dict, idx: int) -> bool:
 
 def _set_and_test(data: dict, idx: int, token: str) -> bool:
     inst = data["instances"][idx]
+    url = _checked_url(inst["url"])
+    if not url:
+        return False
     print(f"  {DIM}Testing...{RESET}", end="", flush=True)
-    info = caps.probe(inst["url"], token)
+    info = caps.probe(url, token)
     if not info["ok"]:
         print(f"\r  {RED}✖ {_probe_failure_line(info, inst['name'])}{RESET}          ")
         if ask_choice(f"  Save it anyway? (y/n): ", ["y", "n"],
@@ -822,7 +868,7 @@ def edit_instance(data: dict):
     instances = data.get("instances", [])
     print(f"\n{BOLD}  Edit / delete:{RESET}\n")
     for i, inst in enumerate(instances, 1):
-        print(f"  {CYAN}{i}.{RESET}  {inst['name']}  {DIM}{inst['url']}{RESET}")
+        print(f"  {CYAN}{i}.{RESET}  {inst['name']}  {DIM}{_display_url(inst['url'])}{RESET}")
     print(f"\n  {YELLOW}b{RESET}  back\n")
 
     valid = [str(i) for i in range(1, len(instances) + 1)] + ["b"]
@@ -847,9 +893,10 @@ def edit_instance(data: dict):
         lvl    = int(inst.get("min_access_level") or 0)
 
         print(f"\n  {BOLD}{inst['name']}{RESET}")
-        print(f"  {DIM}URL     : {inst['url']}{RESET}")
+        display_url = _display_url(inst["url"])
+        print(f"  {DIM}URL     : {display_url}{RESET}")
         print(f"  {DIM}Token   : {creds.mask(tok)}  (env: {inst.get('token_env','-')}){RESET}")
-        print(f"  {DIM}Folder  : {build_cfg(inst)['master_dir']}/{RESET}")
+        print(f"  {DIM}Folder  : {_instance_location(inst)[2]}/{RESET}")
         print(f"  {DIM}Access  : {access_label(lvl)}{RESET}")
         print(f"  {DIM}          {access_summary(lvl)}{RESET}\n")
 
@@ -877,6 +924,8 @@ def edit_instance(data: dict):
             continue
 
         if action == "1":
+            if not _checked_url(inst["url"]):
+                continue
             try:
                 token = creds.prompt_token("New token")
             except (KeyboardInterrupt, EOFError):
@@ -911,10 +960,10 @@ def edit_instance(data: dict):
 
         elif action == "3":
             try:
-                new = _normalize_url(input(f"  New URL [{inst['url']}]: ").strip())
+                new = _normalize_url(input(f"  New URL [{display_url}]: ").strip())
             except (KeyboardInterrupt, EOFError):
                 continue
-            if new:
+            if new and (new := _checked_url(new)):
                 inst["url"] = new
                 caps.clear_cache(inst["name"])
                 if _try_save(data):
@@ -930,7 +979,7 @@ def edit_instance(data: dict):
             inst["master_dir"] = nb
             inst["folder"]     = "" if nf == "-" else (nf or folder)
             if _try_save(data):
-                print(f"  {GREEN}✔ {build_cfg(inst)['master_dir']}/{RESET}")
+                print(f"  {GREEN}✔ {_instance_location(inst)[2]}/{RESET}")
 
         elif action == "5":
             inst["min_access_level"] = _pick_access_level(lvl)
@@ -938,8 +987,11 @@ def edit_instance(data: dict):
                 print(f"  {GREEN}✔ {access_summary(inst['min_access_level'])}{RESET}")
 
         elif action == "6":
+            url = _checked_url(inst["url"])
+            if not url:
+                continue
             print(f"  {DIM}Testing...{RESET}", end="", flush=True)
-            info = caps.probe(inst["url"], tok)
+            info = caps.probe(url, tok)
             if info["ok"]:
                 print(f"\r  {GREEN}✔ {caps.summary_line(info)}{RESET}       ")
                 _print_caps(info)
@@ -984,9 +1036,14 @@ def print_instances():
 
     print_header("Configured GitLabs", f"{len(insts)} instances")
     for i, inst in enumerate(insts, 1):
-        cfg  = build_cfg(inst)
         mark = f"{GREEN}●{RESET}" if inst["name"] == active else f"{DIM}○{RESET}"
-        tok  = creds.resolve_token(inst)
+        try:
+            cfg = build_cfg(inst)
+        except InstanceURLError as exc:
+            print(f"  {CYAN}{i}.{RESET}  {mark}  {BOLD}{inst['name']}{RESET}")
+            print_warn(str(exc))
+            continue
+        tok = cfg["token"]
         if not tok:
             state = f"{RED}no token{RESET}"
         else:
@@ -996,7 +1053,7 @@ def print_instances():
             else:
                 state = f"{RED}{_probe_failure_line(info, inst['name'])}{RESET}"
         name = inst["name"]
-        url  = inst["url"]
+        url  = cfg["url"]
         print(f"  {mark} {CYAN}{i}.{RESET} {BOLD}{name}{RESET}")
         print(f"       {DIM}url      :{RESET} {url}")
         print(f"       {DIM}folder   :{RESET} {cfg['master_dir']}")

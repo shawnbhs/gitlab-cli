@@ -36,7 +36,7 @@ HUB = {
 
 GLOBEX = {                       # deliberately NO 'folder' key at all
     "name": "globex",
-    "url": "http://git.example.net/",
+    "url": "https://git.example.net/",
     "master_dir": "MasterGroups",
     "token_env": "GITLAB_TOKEN_GLOBEX",
 }

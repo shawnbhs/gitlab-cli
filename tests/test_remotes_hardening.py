@@ -22,8 +22,8 @@ from _bootstrap import TempTreeTestCase, git, assert_no_credentials
 import remotes
 
 FAKE_TOKEN = "glpat-" + "FAKEsecretFAKEsecret"
-CLEAN = "http://git.example.net/initech/feed-ms.git"
-DIRTY = f"http://oauth2:{FAKE_TOKEN}@git.example.net/initech/feed-ms.git"
+CLEAN = "https://git.example.net/initech/feed-ms.git"
+DIRTY = f"https://oauth2:{FAKE_TOKEN}@git.example.net/initech/feed-ms.git"
 
 
 class CredentialDetectionTests(unittest.TestCase):
@@ -144,12 +144,31 @@ class ScrubTests(TempTreeTestCase):
         self.assertEqual(url, CLEAN)
 
     def test_the_token_is_stored_before_it_is_stripped(self):
-        """Order matters: strip first and the repo can no longer authenticate."""
         repo = self.make_repo("initech/feed-ms", origin=DIRTY)
+        urls_at_approval = []
+
+        def approve(clean_url, cred):
+            current_url = git("remote", "get-url", "origin", cwd=repo).stdout.strip()
+            urls_at_approval.append(remotes.has_creds(current_url))
+            return self._record(clean_url, cred)
+
+        remotes._credential_approve = approve
         remotes.scrub([repo], save_to_store=True)
         self.assertEqual(self.approved, [CLEAN])
+        self.assertEqual(urls_at_approval, [True])
+        assert_no_credentials(self, repo)
 
-    def test_the_token_is_saved_once_per_host_not_once_per_repo(self):
+    def test_scrub_removes_http_userinfo_without_saving_it(self):
+        repo = self.make_repo("initech/feed-ms", origin=DIRTY.replace("https:", "http:", 1))
+        stats = remotes.scrub([repo], save_to_store=True)
+        self.assertEqual(stats["cleaned"], 1)
+        self.assertEqual(stats["saved"], 0)
+        self.assertEqual(self.approved, [])
+        assert_no_credentials(self, repo)
+        self.assertEqual(git("remote", "get-url", "origin", cwd=repo).stdout.strip(),
+                         "http://git.example.net/initech/feed-ms.git")
+
+    def test_the_token_is_saved_once_per_origin_not_once_per_repo(self):
         repos = [self.make_repo(f"initech/p{i}", origin=DIRTY) for i in range(3)]
         stats = remotes.scrub(repos, save_to_store=True)
         self.assertEqual(stats["cleaned"], 3)

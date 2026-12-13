@@ -44,7 +44,7 @@ from _bootstrap import TempTreeTestCase  # noqa: F401  (path bootstrap)
 import api
 
 
-URL = "http://h"
+URL = "https://gitlab.example.invalid"
 HEADERS = {"PRIVATE-TOKEN": "x"}
 
 
@@ -76,7 +76,9 @@ class _FakeRequests:
         self.script = list(script)
         self.calls = []
 
-    def get(self, url, headers=None, params=None, timeout=None):
+    def get(self, url, headers=None, params=None, timeout=None, *, allow_redirects):
+        if allow_redirects:
+            raise AssertionError("HTTP client must not follow redirects automatically")
         self.calls.append({"url": url, "params": dict(params or {})})
         item = self.script.pop(0) if self.script else _Resp(200, [])
         if isinstance(item, BaseException):
@@ -801,7 +803,7 @@ class NoSilentTruncationRemainsTests(unittest.TestCase):
         """Errors carry URLs; URLs here never carry credentials, and the
         headers dict is never interpolated into a message."""
         e = api.ApiError(401, "Invalid or expired token",
-                         "http://h/api/v4/projects")
+                         "https://gitlab.example.invalid/api/v4/projects")
         self.assertNotIn("PRIVATE-TOKEN", str(e))
         self.assertNotIn("headers", str(e))
 

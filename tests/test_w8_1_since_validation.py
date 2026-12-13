@@ -168,7 +168,9 @@ class SinceValidationTests(TempTreeTestCase):
 
     def test_a_loosely_interpreted_value_is_flagged_as_such(self):
         """Accepted-but-odd input is accepted WITH a visible caveat."""
-        parsed, epoch, note = log.validate_since("2026-13-45")
+        # Git resolves the relative offset and ignores the trailing word.
+        parsed, epoch, note = log.validate_since("2 weeks ago please")
+        self.assertIsNotNone(epoch)
         self.assertIn("loosely", note.lower())
 
     def test_shortcut_expansion_still_works(self):

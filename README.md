@@ -76,8 +76,8 @@ Any other MCP client takes the same two parts: `command` is
 `["/path/to/gitlab-cli/gitlab_cli.py", "mcp"]`.
 
 - `GITLAB_MCP_READ_ONLY=1` turns every write off: write tools are rejected
-  before a preview is built, and the HTTP layer refuses every `POST`, `PUT`
-  and `DELETE`. Use it whenever the agent only needs to look.
+  before a preview is built, and the HTTP layer refuses `POST`, `PUT`,
+  `PATCH`, and `DELETE`. Use it whenever the agent only needs to look.
 - The server reads tokens from `~/.gitlab-cli/env`, like the CLI. **Do not put
   a token in the MCP client's config**: those files are plain text.
 
@@ -99,6 +99,25 @@ The wizard asks for:
 
 It then tests the token and tells you exactly what access you have.
 
+### HTTPS and existing instances
+
+Use the final `https://` GitLab URL for the CLI and MCP server, including
+for self-hosted instances. Authenticated API requests do not follow
+redirects. Plain HTTP is not accepted for token authentication, even on
+a private network or if the endpoint redirects to HTTPS.
+
+If an existing instance uses HTTP, ask your GitLab administrator to enable
+HTTPS first. Then update that instance's `url` in
+`~/.gitlab-cli/instances.json` to the HTTPS address. Keep the instance name,
+clone directories, and token settings unchanged. If your instance uses a
+private certificate authority, configure your client to trust that CA
+instead of disabling certificate verification.
+
+Existing clones keep their own remote URLs. Update any HTTP remotes to
+credential-free HTTPS clone URLs before fetching or pushing. If a token
+was sent over HTTP, revoke or rotate it on GitLab before using the HTTPS
+endpoint.
+
 ### Getting a token
 
 GitLab → **Settings → Access Tokens** → create a new token.
@@ -110,7 +129,7 @@ write actions.
 |--------------------|-----------|
 | `read_api`         | listing groups, projects and members (minimum) |
 | `read_repository`  | clone and fetch (minimum) |
-| `api`              | write actions: comments, approvals, merges, branches (MCP server and `gitlab-cli report`) |
+| `api`              | write actions such as comments, merges, branch protection and direct membership; GitLab also checks your permissions on the target |
 | `write_repository` | push, if you need it |
 
 > **Important:** use a Personal Access Token, **not** a project or group
@@ -135,19 +154,19 @@ generic `GITLAB_TOKEN` applies only to the active instance; legacy inline
 tokens may be migrated out of `instances.json`. Keep real credentials out of
 commands, transcripts, issue reports, and this public repository.
 
-### The token is never written into a repository
+### Git credentials
 
-A clone needs the token, but the tool does not put it in the clone's
-remote URL. The token is handed to git's credential store
-(`~/.git-credentials`, mode 0600): this is **plaintext at rest**, so
-protect that file and account. The remote URL in `.git/config` is
-credential-free; the tool also tightens that file to mode 0600. `git pull`
-inside the clone uses the credential helper. A disclosed token still needs
-server-side rotation; deleting a local copy does not revoke it.
+When cloning with the configured token, the CLI passes it in Git's process
+environment for the trusted HTTPS origin only (host and port). That
+operation refuses redirects and URL rewrites. The token is not added to the
+remote URL, `.git/config`, or a Git credential helper during clone. The CLI
+sets the clone's `.git/config` to mode 0600.
 
-If your clones predate this behaviour they may still carry
-`http://oauth2:<token>@host/...` in `.git/config`. `gitlab-cli remotes`
-finds them and `gitlab-cli remotes --fix` cleans them up.
+For later `git pull`, `git push`, or `gitlab-cli sync` on a private clone,
+configure Git authentication separately. Check the clone's fetch and push
+URLs before using a credential helper. Older clones may still have tokens
+in their URLs. See [Remote audit](#remote-audit) and
+[HTTPS and existing instances](#https-and-existing-instances).
 
 ---
 
@@ -221,6 +240,8 @@ gitlab-cli remotes [dir] [--fix]    # audit remotes (active instance only)
 gitlab-cli harden-perms [--dry-run] [root ...]
 gitlab-cli report create-group   NAME [--path] [--parent] [--visibility]
 gitlab-cli report create-project NAME [--namespace] [--path] [--visibility] [--description] [--readme]
+gitlab-cli report protect-branch PROJECT BRANCH --push ROLE --merge ROLE
+gitlab-cli report set-member PROJECT USER_ID --role ROLE
 gitlab-cli report migration --source-instance SRC --target-instance DST --source-group PATH [--target-group PATH]
 gitlab-cli --help                   # this list
 ```
@@ -323,6 +344,14 @@ gitlab-cli report create-group backend --parent example-team
 gitlab-cli report create-project service-a --namespace example-team/backend --readme
 ```
 
+### Protecting branches and setting project roles
+
+`protect-branch` sets push and merge roles on one exact branch and disables
+force pushes. `set-member` adds or updates a direct project role by numeric
+user ID; inherited access is unchanged. Both preview changes before applying
+them. See [CLI write commands](docs/CLI.md#write-commands) for role options,
+examples, and verification behavior.
+
 ### Clearing out entries you can no longer act on
 
 The Error Log screen offers `s` — *remove entries whose directory no
@@ -359,9 +388,9 @@ done" once coexisted with a large share of a group's projects never
 fetched.
 
 It reports, per instance, what the server has versus what is on disk,
-probes GitLab's rename redirect so a renamed project is not counted as
-both missing and orphan, and flags shallow, broken and duplicated
-clones. A partial fetch is reported as **UNKNOWN**, never as zero.
+checks whether the old project path directly returns the current path in
+its API response, and flags shallow, broken and duplicated clones. It
+reports an HTTP redirect or partial fetch as **UNKNOWN**, never as zero.
 
 Its exit code is the machine-readable half of the report, and each code
 names one category so a caller can tell a *correctness* failure from an
@@ -403,6 +432,18 @@ Failures are written to a per-group error log next to the destination
 `.acme__platform__core_errors.json`). The group shows `⚠` in the
 menu while that log has entries, and **Retry** re-runs only the failed
 projects. Ctrl-C saves the log before exiting.
+
+### Git LFS files
+
+The initial checkout skips downloading LFS objects. A separate LFS pull
+runs without the CLI's configured GitLab token because LFS may contact
+other endpoints. If Git LFS is unavailable or cannot download the files,
+the clone is kept and reported as `lfs_incomplete` (a shallow clone still
+reports `shallow` and includes the LFS warning). Files may still be LFS
+pointers. For private LFS content, verify the LFS endpoints and configure
+separate authentication for those trusted HTTPS endpoints before running
+`git lfs pull` in the clone. A completed checkout does not verify LFS
+objects for every ref.
 
 ### Very large repositories
 
@@ -482,10 +523,10 @@ the answer it gives back:
 
 | the server says | conclusion |
 |---|---|
-| 200 at a different path | **renamed** — this is the server following its own redirect, not a guess |
-| 200 at the same path | still there |
-| 404 | gone |
-| 401 / 403 / 429 / 5xx / timeout | **undetermined** — never read as a deletion |
+| 200 reporting a different path | **renamed** — GitLab returned the new path in the response |
+| 200 reporting the same path | still there |
+| 404 | not found under that path (can also mean the token lacks access) |
+| 3xx / 401 / 403 / 429 / 5xx / timeout | **undetermined** — never read as a deletion; redirects are not followed |
 
 A renamed project is *repaired in place*: the remote is repointed and
 the directory is moved to where the new path belongs. Nothing is
@@ -557,9 +598,9 @@ gitlab-cli harden-perms                    # apply
 gitlab-cli harden-perms /some/other/tree   # including a tree this tool did not create
 ```
 
-New clones are created with a private `.git/config` (see *Credentials*
-below), but that does nothing for repositories cloned before the fix, or
-by git directly. This walks every repository under each root and tightens
+New clones are created with a private `.git/config` (see
+[Git credentials](#git-credentials)), but that does nothing for repositories
+cloned before the fix, or by git directly. This walks every repository under each root and tightens
 `.git/config`, the reflog, `FETCH_HEAD` and `.git` itself to 0600/0700.
 
 The walk is **exhaustive**: it does not stop at the first `.git` it
@@ -723,9 +764,13 @@ checkouts and `git worktree` trees inside another repository — so a
 credential hidden one level down is not missed. It never descends into a
 `.git` directory and never follows symlinks.
 
-`--fix` strips tokens out of those URLs and hands them to
-`git credential store`. Pulling still works, but the token is no longer
-sitting in `.git/config`, and the file is tightened to mode 600.
+`--fix` strips embedded credentials from supported remote URLs and tightens
+the affected `.git/config` files to mode 0600. For supported HTTPS URLs,
+it can also hand the old credential to Git's configured credential helper;
+helper storage depends on your Git configuration. It does not convert HTTP
+to HTTPS. Replace old HTTP URLs with credential-free HTTPS URLs before
+using those remotes. Revoke or rotate any exposed token on GitLab:
+removing it from a URL does not revoke it.
 
 > Why this matters: a token embedded in a remote URL is stored in
 > `.git/config` in plain text, and any script running `git remote -v`

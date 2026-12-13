@@ -16,6 +16,7 @@
 import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
+import ssl
 import subprocess
 import threading
 import unittest
@@ -71,8 +72,8 @@ class CloneConfigHygieneTests(TempTreeTestCase):
         git("push", "-q", "origin", "HEAD:refs/heads/main", cwd=work)
         return src
 
-    def test_local_http_clone_authenticates_without_persisting_token(self):
-        """Real smart-HTTP clone, synthetic token, isolated git config, loopback only."""
+    def test_local_https_clone_authenticates_without_persisting_token(self):
+        """Real Git and certificate verification; loopback only and synthetic auth."""
         src = self._local_source()
         r = git("symbolic-ref", "HEAD", "refs/heads/main", cwd=src)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -131,31 +132,40 @@ class CloneConfigHygieneTests(TempTreeTestCase):
                     if ":" in line and not line.lower().startswith("status:"):
                         key, value = line.split(":", 1)
                         self.send_header(key, value.strip())
+                # Frame the response so TLS EOF is not needed to delimit it.
+                self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
 
-        # All subprocesses, including git credential approve, use throwaway HOME.
+        cert = os.path.join(self.tmp, "tls-cert.pem")
+        key = os.path.join(self.tmp, "tls-key.pem")
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+             "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+             "-keyout", key, "-out", cert],
+            check=True, capture_output=True, timeout=20)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, key)
+        # Trust only the fixture certificate; never disable TLS verification.
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                "HOME": self.tmp, "XDG_CONFIG_HOME": self.tmp,
                "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
                "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "echo",
-               "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
+               "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1", "GIT_SSL_CAINFO": cert}
         with ThreadingHTTPServer(("127.0.0.1", 0), GitHandler) as server:
+            server.socket = tls.wrap_socket(server.socket, server_side=True)
             server.fixture_root = self.tmp
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
-                url = f"http://127.0.0.1:{server.server_port}/src.git"
-                dst = os.path.join(self.dest, "http-clone")
-                with patch.dict(os.environ, env, clear=True), \
-                        patch.object(git_mod, "save_credential", return_value=False), \
-                        patch.object(git_mod, "credential_known", return_value=True):
-                    # Disable helper fallback: only the clone process's auth header can pass.
+                url = f"https://127.0.0.1:{server.server_port}/src.git"
+                dst = os.path.join(self.dest, "https-clone")
+                with patch.dict(os.environ, env, clear=True):
                     ok = git_mod.clone_repo(FAKE, url, dst)
             finally:
                 server.shutdown()
                 worker.join(timeout=5)
-        self.assertTrue(ok, "authenticated local smart-HTTP clone failed")
+        self.assertTrue(ok, "authenticated local smart-HTTPS clone failed")
         self.assertIn("GET", requests_seen)
         self.assertIn("POST", requests_seen)
         assert_no_credentials(self, dst)
@@ -163,7 +173,10 @@ class CloneConfigHygieneTests(TempTreeTestCase):
         with open(config, "r", encoding="utf-8") as fh:
             text = fh.read()
         self.assertNotIn(FAKE, text)
+        self.assertNotIn(expected_auth, text)
+        self.assertNotIn("extraheader", text.lower())
         self.assertIn(url, text)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, ".git-credentials")))
 
     def test_a_clean_clone_has_no_credential_in_config(self):
         # baseline: proves the assertion helper passes on a good repo
@@ -192,7 +205,7 @@ class CloneConfigHygieneTests(TempTreeTestCase):
     def test_inject_token_is_only_for_the_command_line_not_for_disk(self):
         # documents the mechanism: the tokenised URL is what git persists,
         # so anything using inject_token must clean up after itself.
-        url = git_mod.inject_token("http://git.example.net/initech/a.git", FAKE)
+        url = git_mod.inject_token("https://git.example.net/initech/a.git", FAKE)
         self.assertIn("@", url.split("://", 1)[1].split("/", 1)[0])
         self.assertTrue(remotes.has_creds(url))
 
@@ -218,7 +231,7 @@ class LiveCloneHygieneTests(TempTreeTestCase):
         self.assertTrue(cfg and cfg.get("token"), "active instance token required")
         selected, active = urlsplit(url), urlsplit(cfg["url"])
         self.assertTrue(
-            selected.scheme in ("http", "https") and
+            selected.scheme == "https" and
             selected.scheme == active.scheme and selected.netloc == active.netloc and
             not selected.username and not selected.password and
             selected.path.endswith(".git") and not selected.query and not selected.fragment,

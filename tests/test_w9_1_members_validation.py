@@ -41,7 +41,7 @@ import members
 import log
 from printer import menu_key
 
-CFG = {"url": "http://git.example.net", "headers": {}}
+CFG = {"url": "https://git.example.net", "headers": {}}
 USER = {"name": "Ali", "id": 7}
 
 EVENT = {
@@ -558,7 +558,7 @@ class NoSilentDefaultTests(MembersScreenTestCase):
         try:
             for answer in ("3", "4"):
                 calls.clear()
-                _out, txt = drive(members.cmd_user_actions, [answer],
+                _out, txt = drive(members.cmd_user_actions, [answer, "y"],
                                   CFG, dict(user))
                 self.assertEqual(calls, [],
                                  msg=f"key {answer!r} was not offered on the "

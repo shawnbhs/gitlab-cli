@@ -42,6 +42,9 @@ AUTH_ERR = "fatal: Authentication failed for 'https://hub.example/x.git/'"
 GONE_ERR = "remote: The project you were looking for could not be found."
 
 
+ORIGIN = "https://h"
+
+
 class Recorder:
     """Stands in for git.py's subprocess layer and records every argv."""
 
@@ -52,6 +55,10 @@ class Recorder:
 
     def __call__(self, args, cwd=None, timeout=None, env_extra=None):
         self.calls.append(list(args))
+        if "--get-url" in args:
+            return (0, args[-1], "")  # Git reports no URL rewrite.
+        if "ls-files" in args or args[1:] == ["lfs", "version"]:
+            return (0, "", "")  # These fixtures have no LFS files.
         if self.i < len(self.script):
             r = self.script[self.i]
         else:
@@ -63,17 +70,16 @@ class Recorder:
         return self.calls[n] if n < len(self.calls) else []
 
     def any_with(self, token):
-        return any(token in a for c in self.calls for a in c)
+        return any(token in call for call in self.calls)
 
 
 class StubBase(unittest.TestCase):
-    """Neutralises printing, logging and credential I/O for every test."""
+    """Captures messages and skips post-clone config I/O for stubbed clones."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="w69_")
         self._saved = {}
         for name in ("print_ok", "print_warn", "print_error", "log_error",
-                     "save_credential", "credential_known",
                      "remote_has_userinfo", "_harden_repo_config"):
             self._saved[name] = getattr(gitmod, name)
         self.warnings = []
@@ -82,25 +88,20 @@ class StubBase(unittest.TestCase):
         gitmod.print_error = lambda m="", *a, **k: self.warnings.append(str(m))
         self.logged = []
         gitmod.log_error = lambda k, v="": self.logged.append((k, v))
-        gitmod.save_credential = lambda *a, **k: True
-        gitmod.credential_known = lambda *a, **k: True
         gitmod.remote_has_userinfo = lambda *a, **k: False
         gitmod._harden_repo_config = lambda *a, **k: None
 
     def tearDown(self):
         for name, fn in self._saved.items():
             setattr(gitmod, name, fn)
-        for attr in ("_run", "_git", "is_shallow", "shallow_depth"):
-            if attr in getattr(self, "_patched", ()):
-                setattr(gitmod, attr, self._orig[attr])
+        for name, fn in getattr(self, "_orig", {}).items():
+            setattr(gitmod, name, fn)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def patch(self, **kw):
-        self._patched = getattr(self, "_patched", set())
         self._orig = getattr(self, "_orig", {})
         for k, v in kw.items():
             self._orig.setdefault(k, getattr(gitmod, k))
-            self._patched.add(k)
             setattr(gitmod, k, v)
 
 
@@ -146,7 +147,7 @@ class TestCloneFallback(StubBase):
         self.assertFalse(r["shallow"])
 
     def test_transfer_cap_falls_back_to_shallow_and_is_NOT_ok(self):
-        # call 0 = full clone (fails with the cap), call 1 = --depth clone
+        # Full clone fails with the cap; the next clone uses --depth.
         rec = self._stub_clone([(128, "", CAP_ERR), (0, "", "")],
                                shallow_after=True, depth=10)
         target = os.path.join(self.tmp, "big")
@@ -207,13 +208,16 @@ class TestCloneFallback(StubBase):
                                        os.path.join(self.tmp, "h"),
                                        allow_shallow=False)
         self.assertNotEqual(r["status"], gitmod.S_SHALLOW)
+        self.assertEqual(sum("clone" in call for call in rec.calls), 1)
         self.assertFalse(rec.any_with("--depth=10"))
 
     def test_failed_fallback_reports_the_original_error_not_success(self):
-        self._stub_clone([(128, "", CAP_ERR), (128, "", CAP_ERR)])
+        rec = self._stub_clone([(128, "", CAP_ERR), (128, "", GONE_ERR)])
         r = gitmod.clone_repo_detailed("tok", "https://h/x.git",
                                        os.path.join(self.tmp, "i"))
         self.assertNotIn(r["status"], ("ok", gitmod.S_SHALLOW))
+        self.assertTrue(rec.any_with("--depth=10"))
+        self.assertIn("curl 18", r["detail"])
 
     def test_a_successful_clone_that_is_shallow_is_still_not_ok(self):
         # Defence in depth: even if git itself returns rc 0 with a shallow
@@ -289,6 +293,8 @@ class TestDeepenRepo(StubBase):
         state = {"n": 10, "shallow": True, "calls": 0}
 
         def run(args, cwd=None, timeout=None, env_extra=None):
+            if "--get-url" in args:
+                return (0, args[-1], "")
             state["calls"] += 1
             state["n"] += 1
             if state["n"] >= 19:
@@ -299,7 +305,7 @@ class TestDeepenRepo(StubBase):
                    _git=lambda *a, **k: (0, "https://h/x.git", ""),
                    is_shallow=lambda q: state["shallow"],
                    shallow_depth=lambda q: state["n"])
-        r = gitmod.deepen_repo(p, token="tok", step=1)
+        r = gitmod.deepen_repo(p, token="tok", step=1, origin=ORIGIN)
         self.assertTrue(r["complete"])
         self.assertEqual(r["commits"], 19)
         self.assertEqual(state["calls"], 9)

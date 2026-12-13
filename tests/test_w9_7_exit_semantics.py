@@ -83,7 +83,7 @@ class RefereeCase(TempTreeTestCase):
     """
 
     HOST = "git.example.net"
-    URL = "http://git.example.net"
+    URL = "https://git.example.net"
 
     def remote_projects(self):
         return [{"id": 1, "path_with_namespace": "grp/a",
@@ -334,7 +334,7 @@ class OperationalFailuresExitTwo(RefereeCase):
         self.clean_repo("grp/a")
 
         def boom(*a, **k):
-            raise VM.OperationalError("cannot reach http://git.example.net: refused")
+            raise VM.OperationalError("cannot reach https://git.example.net: refused")
 
         code, out = self.run_main(api=boom)
         self.assertEqual(code, VM.EXIT_ERROR, out)

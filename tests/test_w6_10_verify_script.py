@@ -308,7 +308,7 @@ class ApiContract(unittest.TestCase):
         VM.api_request = fake
         try:
             with self.assertRaises(VM.OperationalError) as ctx:
-                VM.paginate("http://h", "/api/v4/projects", "t", {}, "probe")
+                VM.paginate("https://gitlab.example.invalid", "/api/v4/projects", "t", {}, "probe")
             self.assertIn("UNKNOWN", str(ctx.exception))
         finally:
             VM.api_request = orig
@@ -323,7 +323,7 @@ class ApiContract(unittest.TestCase):
         orig = VM.api_request
         VM.api_request = fake
         try:
-            out = VM.probe_rename("http://h", "t", "ns/old-name")
+            out = VM.probe_rename("https://gitlab.example.invalid", "t", "ns/old-name")
         finally:
             VM.api_request = orig
         self.assertEqual(seen["path"], "/api/v4/projects/ns%2Fold-name")
@@ -334,10 +334,10 @@ class ApiContract(unittest.TestCase):
         orig = VM.api_request
         try:
             VM.api_request = lambda *a, **k: (404, {"_body": "404"}, {})
-            self.assertEqual(VM.probe_rename("http://h", "t", "a/b")["verdict"],
+            self.assertEqual(VM.probe_rename("https://gitlab.example.invalid", "t", "a/b")["verdict"],
                              "deleted")
             VM.api_request = lambda *a, **k: (500, {"_body": "boom"}, {})
-            self.assertEqual(VM.probe_rename("http://h", "t", "a/b")["verdict"],
+            self.assertEqual(VM.probe_rename("https://gitlab.example.invalid", "t", "a/b")["verdict"],
                              "unknown")
         finally:
             VM.api_request = orig
@@ -374,7 +374,7 @@ class RenameAccounting(TempTreeTestCase):
         VM.api_request = fake
         try:
             return VM.verify_instance(
-                {"name": "T", "url": "http://git.example.net",
+                {"name": "T", "url": "https://git.example.net",
                  "token_env": "GITLAB_TOKEN_T"},
                 {"GITLAB_TOKEN_T": FAKE_TOKEN}, local, args)
         finally:
@@ -423,12 +423,12 @@ class RenameAccounting(TempTreeTestCase):
         orig = VM.api_request
 
         def boom(*a, **k):
-            raise VM.OperationalError("cannot reach http://git.example.net: refused")
+            raise VM.OperationalError("cannot reach https://git.example.net: refused")
 
         VM.api_request = boom
         try:
             res = VM.verify_instance(
-                {"name": "T", "url": "http://git.example.net",
+                {"name": "T", "url": "https://git.example.net",
                  "token_env": "GITLAB_TOKEN_T"},
                 {"GITLAB_TOKEN_T": FAKE_TOKEN}, local, args)
         finally:
@@ -442,7 +442,7 @@ class RenameAccounting(TempTreeTestCase):
         local, _ = VM.scan_tree(self.dest)
         args = VM.build_parser().parse_args([])
         res = VM.verify_instance(
-            {"name": "T", "url": "http://git.example.net",
+            {"name": "T", "url": "https://git.example.net",
              "token_env": "GITLAB_TOKEN_ABSENT"}, {}, local, args)
         self.assertEqual(res["status"], VM.VERDICT_UNKNOWN)
         self.assertEqual(res["counts"], {})
@@ -480,7 +480,7 @@ class PolicyExclusion(TempTreeTestCase):
         VM.api_request = fake
         try:
             return VM.verify_instance(
-                {"name": "T", "url": "http://git.example.net",
+                {"name": "T", "url": "https://git.example.net",
                  "token_env": "GITLAB_TOKEN_T"},
                 {"GITLAB_TOKEN_T": FAKE_TOKEN}, local, args)
         finally:
@@ -552,7 +552,7 @@ class ExitCodes(TempTreeTestCase):
             self.assertFalse(re.search(r"glpat-[A-Za-z0-9_\-]{16,}", text))
 
     # helpers -------------------------------------------------------------
-    def _write_cfg(self, url="http://git.example.net/"):
+    def _write_cfg(self, url="https://git.example.net/"):
         p = os.path.join(self.tmp, "instances.json")
         with open(p, "w") as fh:
             json.dump({"instances": [{"name": "T", "url": url,

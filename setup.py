@@ -1264,7 +1264,7 @@ def _instance_check(deep: bool = True) -> list[str]:
 
     for inst in insts:
         name = inst["name"]
-        print(f"\n  {BOLD}{WHITE}{name}{RESET} {DIM}{inst['url']}{RESET}")
+        print(f"\n  {BOLD}{WHITE}{name}{RESET} {DIM}{I._display_url(inst['url'])}{RESET}")
 
         token = creds.resolve_token(inst)
         if not token:

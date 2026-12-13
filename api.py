@@ -48,6 +48,7 @@ import re
 import inspect
 import threading
 import time
+from urllib.parse import urlsplit
 
 import requests
 from printer import print_error
@@ -166,7 +167,6 @@ def _short(url: str) -> str:
 
 def _host(url: str) -> str:
     try:
-        from urllib.parse import urlsplit
         return urlsplit(str(url)).hostname or ""
     except ValueError:
         return ""
@@ -346,8 +346,8 @@ def _explain(status: int, url: str, code: str = "") -> str:
 def request(url: str, headers: dict, params: dict = None,
             quiet: bool = False, record: bool = True) -> requests.Response | None:
     """
-    Single GET request. Returns None on a TRANSPORT error (timeout / connection
-    refused); an HTTP error status comes back as a real response so the caller
+    Single HTTPS GET request. Returns None on a rejected URL or transport
+    error; an HTTP error status comes back as a real response so the caller
     can tell 404 apart from 500.
 
     record=True (DEFAULT): every transport failure and every >=400 status is
@@ -365,14 +365,20 @@ def request(url: str, headers: dict, params: dict = None,
             record_failure(status, message, url, quiet=quiet)
 
     try:
+        target = urlsplit(url if isinstance(url, str) else "")
+        is_https = target.scheme == "https" and bool(target.hostname)
+    except ValueError:
+        is_https = False
+    if not is_https:
+        if record:
+            record_failure(0, "GitLab API requests require an HTTPS URL", quiet=quiet)
+        return None
+
+    try:
         # Never follow a redirect: requests strips Authorization on a
         # cross-host hop but not PRIVATE-TOKEN. A 3xx is returned and recorded.
-        # ponytail: test stubs whose get() takes no **kwargs skip the flag;
-        # the real requests.get always takes it.
-        no_follow = ({"allow_redirects": False}
-                     if _accepts_kwarg(requests.get, "allow_redirects") else {})
         res = requests.get(url, headers=headers, params=params, timeout=TIMEOUT,
-                           **no_follow)
+                           allow_redirects=False)
     except requests.Timeout:
         _fail(0, _explain(0, url, "timeout"))
         return None
