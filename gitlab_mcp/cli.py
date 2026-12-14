@@ -709,7 +709,8 @@ WRITE_SPECS: dict[str, tuple[str, Callable[[argparse.Namespace], dict]]] = {
                                  "ref": a.ref}),
     "protect-branch": ("protect_branch",
                        lambda a: {"project": a.project, "branch": a.branch,
-                                  "push": a.push, "merge": a.merge}),
+                                  "push": a.push, "merge": a.merge,
+                                  **({"replace": True} if a.replace else {})}),
     "set-member": ("set_member",
                    lambda a: {"project": a.project, "user_id": a.user_id,
                               "role": a.role}),
@@ -767,6 +768,8 @@ def run_write(command: str, args: argparse.Namespace) -> int:
         _print_reasons(shown)
         return 1
 
+    if kwargs.get("replace") is True and _context().read_only():
+        return 0  # Read-only replacement prints a plan, including with --yes or closed stdin.
     sys.stdout.flush()  # --yes must not write before buffered output is delivered.
     if not confirm_write(command, preview, bool(args.yes)):
         print("cancelled — nothing was changed")
@@ -782,6 +785,9 @@ def run_write(command: str, args: argparse.Namespace) -> int:
     result = scrub_data(getattr(actions, f"do_{name}")(ctx, **kwargs))
     write_output(render(result, fmt, title=result.get("action")
                         if isinstance(result, dict) else None), args.out)
+    if isinstance(result, dict) and result.get("ok") is False:
+        print(terminal_safe(result.get("error", "write failed")), file=sys.stderr)
+        return 1
     return 0
 
 
@@ -1156,6 +1162,10 @@ def build_parser() -> argparse.ArgumentParser:
     branch_roles = ("developer", "maintainer")
     p.add_argument("--push", choices=branch_roles, required=True)
     p.add_argument("--merge", choices=branch_roles, required=True)
+    p.add_argument("--replace", action="store_true",
+                   help="delete/recreate an existing project rule only on verified GitLab CE (enterprise: false) "
+                        "for a one-commit default branch with no merge requests and force push off; "
+                        "verify readback and attempt rollback on failure")
 
     p = add("set-member", "[write] set a user's direct project membership role")
     p.add_argument("project", metavar="PROJECT", help="project path or numeric ID")

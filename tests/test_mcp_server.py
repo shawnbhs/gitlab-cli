@@ -47,7 +47,7 @@ _REPORTING_FUNCTIONS = (
 _ACTION_NAMES = (
     "sync_local", "clone_missing", "mr_comment", "mr_review_comment",
     "mr_approve", "mr_unapprove", "mr_create", "mr_merge", "issue_comment",
-    "create_branch", "create_group", "create_project",
+    "create_branch", "protect_branch", "create_group", "create_project",
 )
 
 
@@ -528,6 +528,8 @@ class ReadOnlyModeTests(ServerTestCase):
                     "p", 1, "b"),
                 "create_branch": lambda: server_mod._tool_create_branch(
                     "p", "feature", "main"),
+                "protect_branch": lambda: server_mod._tool_protect_branch(
+                    "p", "main", "developer", "developer"),
                 "create_group": lambda: server_mod._tool_create_group("g"),
                 "create_project": lambda: server_mod._tool_create_project("p"),
             }

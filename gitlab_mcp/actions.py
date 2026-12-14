@@ -1109,21 +1109,22 @@ def do_create_branch(ctx: Any, project: str | int, branch: str,
     }
 
 
-# ─── CLI-only governance actions ─────────────────────────────────────────────
+# ─── Governance actions ─────────────────────────────────────────────
 
 def preview_protect_branch(ctx: Any, project: str | int, branch: str,
-                           push: str, merge: str) -> dict:
+                           push: str, merge: str, *, replace: bool = False) -> dict:
     from .branch_policy import preview_protect_branch as preview
 
-    return preview(ctx, project=project, branch=branch, push=push, merge=merge)
+    return preview(ctx, project=project, branch=branch, push=push, merge=merge,
+                   replace=replace)
 
 
 def do_protect_branch(ctx: Any, project: str | int, branch: str, push: str,
-                      merge: str, expected: dict | None = None) -> dict:
+                      merge: str, expected: dict | None = None, *, replace: bool = False) -> dict:
     from .branch_policy import do_protect_branch as execute
 
     return execute(ctx, project=project, branch=branch, push=push, merge=merge,
-                   expected=expected)
+                   expected=expected, replace=replace)
 
 
 def preview_set_member(ctx: Any, project: str | int, user_id: int,

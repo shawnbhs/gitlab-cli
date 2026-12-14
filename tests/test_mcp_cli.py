@@ -879,7 +879,7 @@ class TestWriteFlow(unittest.TestCase):
         self.assertIn("Push: maintainer. Merge: developer. Force push: disabled.", out)
         self.assertNotIn("expected:", out)
         params = {"project": "team/app", "branch": "main",
-                  "push": "maintainer", "merge": "developer"}
+                  "push": "maintainer", "merge": "developer", "replace": False}
         prev.assert_called_once_with(mock.ANY, **params)
         do.assert_called_once_with(mock.ANY, **params, expected=snapshot)
         self.assertIs(do.call_args.kwargs["expected"], snapshot)

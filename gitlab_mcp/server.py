@@ -356,19 +356,22 @@ def _namespace_id(key: str) -> Callable[[dict], dict]:
 
 def _write(name: str, args: dict[str, Any], instance: str | None,
            confirm_token: str | None,
-           pin: Callable[[dict], dict] | None = None) -> dict:
+           pin: Callable[[dict], dict] | None = None, *,
+           preview_in_read_only: bool = False) -> dict:
     """:func:`_write_unscrubbed`, with every byte of the result scrubbed.
 
     Previews, ``done`` results and rejection reasons all pass through
     :func:`scrub`, so a token echoed by GitLab or by gitlab-cli inside a
     successful result is removed exactly like one inside an exception.
     """
-    return scrub(_write_unscrubbed(name, args, instance, confirm_token, pin))
+    return scrub(_write_unscrubbed(name, args, instance, confirm_token, pin,
+                                   preview_in_read_only=preview_in_read_only))
 
 
 def _write_unscrubbed(name: str, args: dict[str, Any], instance: str | None,
                       confirm_token: str | None,
-                      pin: Callable[[dict], dict] | None = None) -> dict:
+                      pin: Callable[[dict], dict] | None = None, *,
+                      preview_in_read_only: bool = False) -> dict:
     """Run one mutating tool through the two-call confirmation flow.
 
     Args:
@@ -380,12 +383,15 @@ def _write_unscrubbed(name: str, args: dict[str, Any], instance: str | None,
             second.
         pin: Optional function mapping the preview to extra keyword arguments
             that only the server may supply to the doer.
+        preview_in_read_only: Allow GET-only preview without a token.
 
     Returns:
         ``needs_confirmation`` (first call), ``done`` (confirmed call),
-        ``rejected`` (read-only, unusable preview, bad token) or ``error``.
+        ``preview`` (GET-only), ``rejected`` (read-only, unusable preview,
+        bad token) or ``error``.
     """
-    if _read_only():
+    read_only = _read_only()
+    if read_only and (not preview_in_read_only or confirm_token is not None):
         return {
             "status": "rejected",
             "reason": (f"{READ_ONLY_ENV} is set: this server is in read-only "
@@ -405,7 +411,11 @@ def _write_unscrubbed(name: str, args: dict[str, Any], instance: str | None,
             doer = getattr(actions, f"do_{name}")
             call = dict(args)
             call.update(extra or {})
-            return {"status": "done", "result": doer(ctx, **call)}
+            result = doer(ctx, **call)
+            if isinstance(result, dict) and result.get("ok") is False:
+                return {"status": "error", "error": result.get("error", "write failed"),
+                        "result": result}
+            return {"status": "done", "result": result}
 
         preview = getattr(actions, f"preview_{name}")(ctx, **args)
     except Exception as exc:                                 # noqa: BLE001
@@ -423,6 +433,9 @@ def _write_unscrubbed(name: str, args: dict[str, Any], instance: str | None,
             "preview": preview,
         }
 
+    if read_only:
+        return {"status": "preview", "preview": {k: v for k, v in preview.items() if k != "expected"},
+                "danger": bool(preview.get("danger"))}
     try:
         issued = confirm_store.issue(name, bound,
                                      pin(preview) if pin else None)
@@ -432,7 +445,7 @@ def _write_unscrubbed(name: str, args: dict[str, Any], instance: str | None,
         return _error(exc)
     result = {
         "status": "needs_confirmation",
-        "preview": preview,
+        "preview": {k: v for k, v in preview.items() if k != "expected"},
         "expires_in": issued["expires_in"],
         "danger": bool(preview.get("danger")),
         "confirm_mode": issued.get("confirm_mode", "agent"),
@@ -888,6 +901,25 @@ def _tool_create_branch(project: str, branch: str, ref: str,
     return _write("create_branch",
                   {"project": project, "branch": branch, "ref": ref},
                   instance, confirm_token)
+
+
+@_write_tool("gitlab_protect_branch")
+def _tool_protect_branch(project: str, branch: str, push: str, merge: str,
+                         replace: bool = False, instance: str | None = None,
+                         confirm_token: str | None = None) -> dict:
+    """Set push and merge roles (developer or maintainer) for one exact branch.
+
+    Set `replace=true` only for an existing project rule on verified GitLab CE
+    (version metadata must report `enterprise: false`):
+    the default branch must have exactly one commit, no project merge requests,
+    and force push disabled. Replacement briefly deletes protection, recreates
+    and verifies it, and attempts to restore original levels on failure.
+    In read-only mode `replace=true` returns a plan without a confirmation token.
+    """
+    return _write("protect_branch", {"project": project, "branch": branch, "push": push,
+                                     "merge": merge, "replace": replace},
+                  instance, confirm_token, pin=lambda preview: {"expected": preview["expected"]},
+                  preview_in_read_only=replace)
 
 
 @_write_tool("gitlab_create_group")

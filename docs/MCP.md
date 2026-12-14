@@ -123,12 +123,27 @@ confirm_token`. Every one also takes the optional parameters `instance` and
 | `gitlab_mr_merge` | **`project`**, **`iid`**, `squash=null`, `remove_source_branch=false` | **Merges a merge request.** This is the most destructive tool. When `squash` is `null`, the project's own default applies. |
 | `gitlab_issue_comment` | **`project`**, **`iid`**, **`body`**, `allow_quick_actions=false` | Posts a comment on an issue. |
 | `gitlab_create_branch` | **`project`**, **`branch`**, **`ref`** | Creates a branch from an existing ref. |
+| `gitlab_protect_branch` | **`project`**, **`branch`**, **`push`**, **`merge`**, `replace=false` | Sets exact branch protection using `developer` or `maintainer` roles. `replace=true` opts into [guarded replacement](CLI.md#write-commands). |
 | `gitlab_create_group` | **`name`**, `path=null`, `parent=null`, `visibility="private"` | Creates a top-level group, or a subgroup when `parent` (the parent group's full path) is given. |
 | `gitlab_create_project` | **`name`**, `namespace=null`, `path=null`, `visibility="private"`, `description=""`, `initialize_with_readme=false` | Creates a project (repository) in `namespace`, a group or subgroup full path. With no `namespace` it goes into the token user's own namespace. `initialize_with_readme=true` gives the repository a first commit and a default branch. |
 
 Branch and ref arguments are checked with gitlab-cli's `git.check_ref`.
 Names such as `-orphan`, ` -c` or `--upload-pack=…` are rejected before any
 request is made.
+
+`gitlab_protect_branch` pins the original rule and freshness checks to the
+confirmation. For verified GitLab Community Edition (CE), readback accepts
+omitted `inherited`, `unprotect_access_levels`, and `allow_force_push` fields,
+but still requires matching push and merge grants and rejects explicit force
+push. CE cannot change push or merge access levels via PATCH. Like the CLI
+`--replace` flag, `replace=true` unprotects and then re-protects an eligible
+branch, automatically attempting to restore the original rule on failure.
+Replacement requires readable version metadata with `enterprise: false`; EE
+and ambiguous responses are refused. A failed replacement returns
+`status: "error"` with the original, requested and observed levels and
+whether rollback was verified. With
+`replace=true` in read-only mode, a successful preview returns `status: "preview"`
+without issuing a confirmation token.
 
 Notes on `gitlab_create_group` and `gitlab_create_project`:
 
@@ -347,10 +362,11 @@ including `1`, `true`, `enabled`, `y`, `2` and typos.
 Two gates enforce read-only mode, and both use the same rule:
 
 * **The early gate in the server** (`server._read_only()`, which delegates to
-  `context.read_only()`) makes every write tool return `status: "rejected"`
-  straight away. When it fires, no preview is built and no token is issued,
-  and a token issued earlier stops working. This covers the local-only write
-  tools `gitlab_sync_local` and `gitlab_clone_missing` too.
+  `context.read_only()`) blocks all writes; tools return `status: "rejected"`
+  straight away, including the local-only `gitlab_sync_local` and
+  `gitlab_clone_missing`. Previously issued tokens cannot execute in this mode.
+  `gitlab_protect_branch` with `replace=true` and no token is the only exception:
+  it can build a GET-only preview but issues no token.
 * **The HTTP gate** (`context.read_only()`, checked by
   `GitLabContext._ensure_writable`) refuses every `POST`, `PUT` and
   `DELETE`. The CLI goes through it as well.

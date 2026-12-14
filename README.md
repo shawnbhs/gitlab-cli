@@ -240,7 +240,8 @@ gitlab-cli remotes [dir] [--fix]    # audit remotes (active instance only)
 gitlab-cli harden-perms [--dry-run] [root ...]
 gitlab-cli report create-group   NAME [--path] [--parent] [--visibility]
 gitlab-cli report create-project NAME [--namespace] [--path] [--visibility] [--description] [--readme]
-gitlab-cli report protect-branch PROJECT BRANCH --push ROLE --merge ROLE
+gitlab-cli report create-branch PROJECT BRANCH REF
+gitlab-cli report protect-branch PROJECT BRANCH --push ROLE --merge ROLE [--replace]
 gitlab-cli report set-member PROJECT USER_ID --role ROLE
 gitlab-cli report migration --source-instance SRC --target-instance DST --source-group PATH [--target-group PATH]
 gitlab-cli --help                   # this list
@@ -349,7 +350,15 @@ gitlab-cli report create-project service-a --namespace example-team/backend --re
 `protect-branch` sets push and merge roles on one exact branch and disables
 force pushes. `set-member` adds or updates a direct project role by numeric
 user ID; inherited access is unchanged. Both preview changes before applying
-them. See [CLI write commands](docs/CLI.md#write-commands) for role options,
+them. `--replace` explicitly opts into delete/recreate for an existing,
+role-only rule on a fresh default branch on GitLab CE. The instance must
+report `enterprise: false` in its version metadata.
+Replacement briefly removes protection; it verifies the new rule and tries to
+restore the original levels on failure. For a GET-only plan, set
+`GITLAB_MCP_READ_ONLY=1`. The MCP equivalent is `gitlab_protect_branch`
+with `replace: true`.
+
+See [CLI write commands](docs/CLI.md#write-commands) for role options,
 examples, and verification behavior.
 
 ### Clearing out entries you can no longer act on

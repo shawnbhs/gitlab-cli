@@ -154,7 +154,7 @@ Each write command previews, asks, and then acts.
 | `mr-merge PROJECT IID [--squash\|--no-squash] [--remove-source-branch]` | Merges the MR, pinned to the previewed sha. |
 | `issue-comment PROJECT IID [BODY] [--body-file FILE] [--allow-quick-actions]` | Posts a comment on an issue. |
 | `create-branch PROJECT BRANCH REF` | Creates a branch from an existing ref. |
-| `protect-branch PROJECT BRANCH --push {developer,maintainer} --merge {developer,maintainer}` | Sets protection for one exact branch, with force push disabled. |
+| `protect-branch PROJECT BRANCH --push {developer,maintainer} --merge {developer,maintainer} [--replace]` | Sets protection for one exact branch, with force push disabled. |
 | `set-member PROJECT USER_ID --role {guest,reporter,developer,maintainer}` | Adds or updates one direct project membership by numeric user ID. |
 | `create-group NAME [--path P] [--parent GROUP] [--visibility private\|internal\|public]` | Creates a top-level group, or a subgroup of `GROUP` (its full path) with `--parent`. |
 | `create-project NAME [--namespace GROUP] [--path P] [--visibility private\|internal\|public] [--description T] [--readme]` | Creates a project (repository) in `GROUP` (a group/subgroup full path). Without `--namespace` it goes into your own namespace. |
@@ -176,8 +176,23 @@ gitlab-cli report set-member example-group/project-a 42 --role reporter
 
 * `protect-branch` requires an existing branch and disables force pushes.
   It refuses overlapping wildcard rules, inherited rules, and complex grants
-  instead of replacing them. Existing rules are updated in place. If GitLab
-  rejects a role change, there is no delete-and-recreate fallback.
+  instead of replacing them. For verified GitLab Community Edition (CE),
+  readback accepts omitted `inherited`, `unprotect_access_levels`, and
+  `allow_force_push` fields. Push and merge grants must still match, and
+  an explicit `allow_force_push: true` fails verification.
+  Ordinary updates use PATCH and never fall back to deleting a rule. CE
+  cannot change push or merge access levels via PATCH; `--replace` opts
+  in to unprotecting and then re-protecting an eligible CE branch. Version
+  metadata must be readable and identify CE (`enterprise: false`); EE and
+  ambiguous responses are refused. The project's default branch must have exactly one
+  commit, no merge requests in any state, and force push already off. Other
+  branches do not count toward the commit check. The CE create request uses
+  scalar push and merge levels and leaves default Maintainer unprotect access
+  unchanged. A reported non-default unprotect grant is refused. Replacement
+  briefly removes protection. If the new rule cannot be verified, the tool attempts to restore
+  the original levels and exits nonzero, even when restoration is verified.
+  If restoration cannot be verified, check GitLab immediately. Set
+  `GITLAB_MCP_READ_ONLY=1` to print the plan without prompting or writing.
 * `set-member` changes only direct project membership for a positive numeric
   user ID. An update preserves the existing expiry and does not change
   inherited or shared access. A grant awaiting GitLab approval is not a
